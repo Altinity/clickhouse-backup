@@ -537,7 +537,7 @@ api:
   listen: "localhost:7171"     # API_LISTEN
   enable_metrics: true         # API_ENABLE_METRICS
   enable_pprof: false          # API_ENABLE_PPROF
-  username: ""                 # API_USERNAME, basic authorization for API endpoint
+  username: ""                 # API_USERNAME, basic authorization for API endpoint, `/health`, `/metrics` and `/debug/pprof/*` don't require it
   password: ""                 # API_PASSWORD
   secure: false                # API_SECURE, use TLS for listen API socket
   ca_cert_file: ""             # API_CA_CERT_FILE
