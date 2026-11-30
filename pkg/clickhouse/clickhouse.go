@@ -1417,6 +1417,13 @@ func (ch *ClickHouse) CreateTable(table Table, query string, dropTable, ignoreDe
 			"allow_experimental_kafka_offsets_storage_in_keeper": 1,
 		}))
 	}
+	// full-definition ATTACH MATERIALIZED VIEW validates SELECT like CREATE since ClickHouse#133025 (26.3.72.8+),
+	// source tables may be not restored (--tables filter), setting available since 24.9
+	if version >= 24009000 && strings.HasPrefix(query, "ATTACH MATERIALIZED VIEW") {
+		ctx = clickhouse.Context(ctx, clickhouse.WithSettings(clickhouse.Settings{
+			"allow_materialized_view_with_bad_select": 1,
+		}))
+	}
 	if err := ch.QueryContext(ctx, query); err != nil {
 		return errors.Wrap(err, "CreateTable: execute create query")
 	}
