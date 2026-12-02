@@ -1115,6 +1115,107 @@ func TestValidateConfigHTTPTimeouts(t *testing.T) {
 	}
 }
 
+func TestValidateConfigS3AuthorizationTokenFile(t *testing.T) {
+	cases := []struct {
+		name    string
+		env     map[string]string
+		apply   func(cfg *Config)
+		wantErr string
+	}{
+		{"token file alone", nil, func(cfg *Config) {}, ""},
+		{"https endpoint", nil, func(cfg *Config) { cfg.S3.Endpoint = "https://storage.example.com" }, ""},
+		{"disable_cert_verification", nil, func(cfg *Config) { cfg.S3.DisableCertVerification = true }, ""},
+		{"access_key", nil, func(cfg *Config) { cfg.S3.AccessKey = "key" }, "not compatible with `access_key` and `secret_key`"},
+		{"secret_key", nil, func(cfg *Config) { cfg.S3.SecretKey = "secret" }, "not compatible with `access_key` and `secret_key`"},
+		{"assume_role_arn", nil, func(cfg *Config) { cfg.S3.AssumeRoleARN = "arn:aws:iam::123456789012:role/backup" }, "not compatible with `assume_role_arn`"},
+		{"AWS_ROLE_ARN", map[string]string{"AWS_ROLE_ARN": "arn:aws:iam::123456789012:role/backup"}, func(cfg *Config) {}, "not compatible with AWS_ROLE_ARN and AWS_WEB_IDENTITY_TOKEN_FILE"},
+		{"AWS_WEB_IDENTITY_TOKEN_FILE", map[string]string{"AWS_WEB_IDENTITY_TOKEN_FILE": "/var/run/secrets/token"}, func(cfg *Config) {}, "not compatible with AWS_ROLE_ARN and AWS_WEB_IDENTITY_TOKEN_FILE"},
+		{"disable_ssl", nil, func(cfg *Config) { cfg.S3.DisableSSL = true }, "requires HTTPS and is not compatible with `disable_ssl: true`"},
+		{"http endpoint", nil, func(cfg *Config) { cfg.S3.Endpoint = "HTTP://minio:9000" }, "requires HTTPS and is not compatible with `endpoint: HTTP://minio:9000`"},
+		{"without token file", map[string]string{"AWS_ROLE_ARN": "arn:aws:iam::123456789012:role/backup"}, func(cfg *Config) {
+			cfg.S3.AuthorizationTokenFile = ""
+			cfg.S3.AccessKey = "key"
+			cfg.S3.DisableSSL = true
+		}, ""},
+		{"use_embedded_backup_restore", nil, func(cfg *Config) {
+			cfg.ClickHouse.UseEmbeddedBackupRestore = true
+			cfg.ClickHouse.Timeout = "4h"
+		}, ""},
+		{"not s3 remote_storage", nil, func(cfg *Config) {
+			cfg.General.RemoteStorage = "gcs"
+			cfg.S3.AccessKey = "key"
+			cfg.S3.DisableSSL = true
+		}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AWS_ROLE_ARN", "")
+			t.Setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "")
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			cfg := DefaultConfig()
+			cfg.General.RemoteStorage = "s3"
+			cfg.S3.AuthorizationTokenFile = "/var/run/secrets/s3/token"
+			tc.apply(cfg)
+			err := ValidateConfig(cfg)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestValidateConfigS3AuthorizationTokenFileDisableCertVerificationWarning(t *testing.T) {
+	t.Setenv("AWS_ROLE_ARN", "")
+	t.Setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "")
+	var buf bytes.Buffer
+	originalLogger := log.Logger
+	originalGlobalLevel := zerolog.GlobalLevel()
+	t.Cleanup(func() {
+		log.Logger = originalLogger
+		zerolog.SetGlobalLevel(originalGlobalLevel)
+	})
+	zerolog.SetGlobalLevel(zerolog.InfoLevel)
+	log.Logger = zerolog.New(&buf)
+
+	cfg := DefaultConfig()
+	cfg.General.RemoteStorage = "s3"
+	cfg.S3.AuthorizationTokenFile = "/var/run/secrets/s3/token"
+	if err := ValidateConfig(cfg); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(buf.String(), "disable_cert_verification") {
+		t.Fatalf("unexpected warning: %s", buf.String())
+	}
+	cfg.S3.DisableCertVerification = true
+	if err := ValidateConfig(cfg); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(buf.String(), `"level":"warn"`) || !strings.Contains(buf.String(), "`authorization_token_file` with `disable_cert_verification: true`") {
+		t.Fatalf("expected disable_cert_verification warning, got: %s", buf.String())
+	}
+}
+
+func TestLoadConfigS3AuthorizationTokenFileFromEnv(t *testing.T) {
+	t.Setenv("AWS_ROLE_ARN", "")
+	t.Setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "")
+	t.Setenv("S3_AUTHORIZATION_TOKEN_FILE", "/var/run/secrets/s3/token")
+	cfg, err := LoadConfig(filepath.Join(t.TempDir(), "nonexistent.yml"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.S3.AuthorizationTokenFile != "/var/run/secrets/s3/token" {
+		t.Fatalf("expected authorization_token_file from S3_AUTHORIZATION_TOKEN_FILE, got %q", cfg.S3.AuthorizationTokenFile)
+	}
+}
+
 func TestParseDurationOrSeconds(t *testing.T) {
 	for value, expected := range map[string]time.Duration{
 		"3000": 3000 * time.Second,
