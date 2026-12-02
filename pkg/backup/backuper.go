@@ -523,6 +523,10 @@ func (b *Backuper) getEmbeddedBackupLocation(ctx context.Context, backupName str
 		if os.Getenv("AWS_ACCESS_KEY_ID") != "" {
 			return fmt.Sprintf("S3('%s/%s/','%s','%s')", s3Endpoint, backupName, os.Getenv("AWS_ACCESS_KEY_ID"), os.Getenv("AWS_SECRET_ACCESS_KEY")), nil
 		}
+		// the bearer token covers only the requests of clickhouse-backup itself, see https://github.com/Altinity/clickhouse-backup/issues/1705
+		if b.cfg.S3.AuthorizationTokenFile != "" {
+			return "", errors.WithStack(errors.New("s3->authorization_token_file only covers clickhouse-backup's own S3 requests, embedded BACKUP / RESTORE is executed by clickhouse-server, which needs its own credentials: set `clickhouse->embedded_backup_disk`, or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY environment variables, or use a config without authorization_token_file"))
+		}
 		return "", errors.WithStack(errors.New("provide s3->access_key and s3->secret_key in config to allow embedded backup without `clickhouse->embedded_backup_disk`"))
 	}
 	if b.cfg.General.RemoteStorage == "gcs" {

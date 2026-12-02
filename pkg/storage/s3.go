@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -50,13 +51,15 @@ func newS3Logger(logger zerolog.Logger) S3LogToZeroLogAdapter {
 	}
 }
 
+// s3BearerTokenLogRe - S3_DEBUG dumps requests with headers, never log the s3.authorization_token_file token
+var s3BearerTokenLogRe = regexp.MustCompile(`(?i)(Authorization:\s*Bearer\s+)\S+`)
+
 func (adapter S3LogToZeroLogAdapter) Logf(severity awsV2Logging.Classification, msg string, args ...interface{}) {
 	msg = fmt.Sprintf("[s3:%s] %s", severity, msg)
 	if len(args) > 0 {
-		adapter.logger.Info().Msgf(msg, args...)
-	} else {
-		adapter.logger.Info().Msg(msg)
+		msg = fmt.Sprintf(msg, args...)
 	}
+	adapter.logger.Info().Msg(s3BearerTokenLogRe.ReplaceAllString(msg, "${1}[MASKED]"))
 }
 
 // RecalculateV4Signature allow GCS over S3, remove Accept-Encoding header from sign https://stackoverflow.com/a/74382598/1204665, https://github.com/aws/aws-sdk-go-v2/issues/1816
@@ -224,7 +227,10 @@ func (s *S3) Connect(ctx context.Context) error {
 		}
 	}
 
-	if awsConfig.Credentials != nil {
+	if s.Config.AuthorizationTokenFile != "" {
+		// skip SigV4 signing, s3AuthorizationTokenMiddleware sets `Authorization: Bearer <token>` instead
+		awsConfig.Credentials = aws.AnonymousCredentials{}
+	} else if awsConfig.Credentials != nil {
 		awsConfig.Credentials = aws.NewCredentialsCache(awsConfig.Credentials)
 	}
 
@@ -246,7 +252,7 @@ func (s *S3) Connect(ctx context.Context) error {
 	awsConfig.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
 
 	// allow GCS over S3, remove Accept-Encoding header from sign https://stackoverflow.com/a/74382598/1204665, https://github.com/aws/aws-sdk-go-v2/issues/1816
-	if strings.Contains(s.Config.Endpoint, "storage.googleapis.com") {
+	if strings.Contains(s.Config.Endpoint, "storage.googleapis.com") && s.Config.AuthorizationTokenFile == "" {
 		// Assign custom client with our own transport
 		awsConfig.HTTPClient = &http.Client{Transport: &RecalculateV4Signature{httpTransport, v4.NewSigner(func(signer *v4.SignerOptions) {
 			signer.DisableURIPathEscaping = true
@@ -256,6 +262,10 @@ func (s *S3) Connect(ctx context.Context) error {
 		o.UsePathStyle = s.Config.ForcePathStyle
 		o.EndpointOptions.DisableHTTPS = s.Config.DisableSSL
 		o.EndpointResolverV2 = s
+		// transferManager below wraps s.client, so its requests get the token too
+		if s.Config.AuthorizationTokenFile != "" {
+			o.APIOptions = append(o.APIOptions, addS3AuthorizationTokenMiddleware(&s3AuthorizationTokenFile{path: s.Config.AuthorizationTokenFile}))
+		}
 	})
 
 	// transferManager wraps the configured client, inheriting endpoint resolver, path-style and the GCS signature transport.

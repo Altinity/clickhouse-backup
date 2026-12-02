@@ -1,0 +1,26 @@
+general:
+  remote_storage: s3
+  upload_concurrency: 4
+  download_concurrency: 4
+clickhouse:
+  host: clickhouse
+  port: 9440
+  username: backup
+  password: meow=& 123?*%# МЯУ
+  secure: true
+  skip_verify: true
+  timeout: 10m
+s3:
+  # s3bearerproxy in front of MinIO, see TestS3AuthorizationTokenFile
+  authorization_token_file: /tmp/s3_token
+  bucket: clickhouse
+  endpoint: https://localhost:9443
+  disable_ssl: false
+  disable_cert_verification: true
+  force_path_style: true
+  path: backup_bearer/{cluster}/{shard}
+  object_disk_path: object_disk_bearer/{cluster}/{shard}
+  compression_format: tar
+  chunk_size: 5242880
+  concurrency: 3
+  allow_multipart_download: true
