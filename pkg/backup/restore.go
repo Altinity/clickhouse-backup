@@ -136,7 +136,7 @@ func (b *Backuper) Restore(backupName, tablePattern string, databaseMapping, tab
 	}
 	//clean partially downloaded requiredBackup
 	if backupMetadata.RequiredBackup != "" {
-		if err = b.cleanPartialRequiredBackup(ctx, disks, backupMetadata.BackupName); err != nil {
+		if err = b.cleanPartialRequiredBackup(ctx, disks, backupMetadata.BackupName, backupMetadata.RequiredBackup); err != nil {
 			return errors.Wrap(err, "cleanPartialRequiredBackup")
 		}
 	}

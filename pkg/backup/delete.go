@@ -1185,19 +1185,100 @@ func (b *Backuper) findOrphanTopLevelNames(ctx context.Context, bd *storage.Back
 	return out, nil
 }
 
-func (b *Backuper) cleanPartialRequiredBackup(ctx context.Context, disks []clickhouse.Disk, currentBackupName string) error {
-	if localBackups, _, err := b.GetLocalBackups(ctx, disks); err == nil {
-		for _, localBackup := range localBackups {
-			if localBackup.BackupName != currentBackupName && localBackup.DataSize+localBackup.CompressedSize+localBackup.MetadataSize+localBackup.RBACSize == 0 {
-				if err = b.RemoveBackupLocal(ctx, localBackup.BackupName, disks, true); err != nil {
-					return errors.Wrapf(err, "CleanPartialRequiredBackups %s -> RemoveBackupLocal cleaning error", localBackup.BackupName)
-				}
-
-				log.Info().Msgf("CleanPartialRequiredBackups %s deleted", localBackup.BackupName)
-			}
+// collectRequiredBackupChain walks the `required_backup` ancestor chain starting from requiredBackupName.
+// Complete local backups are resolved without remote calls; partial or missing ancestors are resolved
+// via remote metadata when b.dst is available. Cycles, self-references, and remote read errors stop
+// traversal cleanly while preserving already-discovered ancestors.
+func (b *Backuper) collectRequiredBackupChain(ctx context.Context, currentBackupName, requiredBackupName string, localByName map[string]LocalBackup) map[string]struct{} {
+	chain := make(map[string]struct{})
+	visited := map[string]struct{}{
+		currentBackupName: {},
+	}
+	for next := requiredBackupName; next != ""; {
+		if _, seen := visited[next]; seen {
+			break
 		}
-	} else {
+		visited[next] = struct{}{}
+		chain[next] = struct{}{}
+
+		if local, ok := localByName[next]; ok && local.Broken == "" {
+			next = local.RequiredBackup
+			continue
+		}
+		if b.dst == nil {
+			break
+		}
+		remoteMeta, err := b.ReadBackupMetadataRemote(ctx, next)
+		if err != nil {
+			log.Warn().Str("backup", currentBackupName).Str("required_backup", next).Err(err).Msg("cleanPartialRequiredBackup: can't read remote metadata for required backup chain")
+			break
+		}
+		next = remoteMeta.RequiredBackup
+	}
+	return chain
+}
+
+// selectPartialRequiredBackups returns local backup names that belong to currentBackupName's
+// `required_backup` chain, lack local metadata.json (staging directories), and are not locked
+// by another live local clickhouse-backup process.
+func (b *Backuper) selectPartialRequiredBackups(ctx context.Context, localBackups []LocalBackup, currentBackupName, requiredBackupName string) []string {
+	if requiredBackupName == "" {
+		return nil
+	}
+	hasPartial := false
+	for _, localBackup := range localBackups {
+		if localBackup.BackupName != currentBackupName && localBackup.Broken == brokenMetadataNotFound {
+			hasPartial = true
+			break
+		}
+	}
+	if !hasPartial {
+		return nil
+	}
+	localByName := make(map[string]LocalBackup, len(localBackups))
+	for _, localBackup := range localBackups {
+		localByName[localBackup.BackupName] = localBackup
+	}
+	requiredChain := b.collectRequiredBackupChain(ctx, currentBackupName, requiredBackupName, localByName)
+	var targets []string
+	for _, localBackup := range localBackups {
+		if _, inChain := requiredChain[localBackup.BackupName]; !inChain {
+			continue
+		}
+		if localBackup.Broken != brokenMetadataNotFound {
+			continue
+		}
+		if pidlock.IsRunning(localBackup.BackupName) {
+			log.Warn().Str("backup", localBackup.BackupName).Msg("cleanPartialRequiredBackup: skip, another clickhouse-backup process still works on this backup")
+			continue
+		}
+		targets = append(targets, localBackup.BackupName)
+	}
+	return targets
+}
+
+func (b *Backuper) cleanPartialRequiredBackup(ctx context.Context, disks []clickhouse.Disk, currentBackupName, requiredBackupName string) error {
+	if requiredBackupName == "" {
+		return nil
+	}
+	localBackups, _, err := b.GetLocalBackups(ctx, disks)
+	if err != nil {
 		return errors.Wrap(err, "CleanPartialRequiredBackups -> GetLocalBackups cleaning error")
+	}
+	targets := b.selectPartialRequiredBackups(ctx, localBackups, currentBackupName, requiredBackupName)
+	if len(targets) == 0 {
+		return nil
+	}
+	prevDst := b.dst
+	defer func() {
+		b.dst = prevDst
+	}()
+	for _, name := range targets {
+		if err = b.RemoveBackupLocal(ctx, name, disks, true); err != nil {
+			return errors.Wrapf(err, "CleanPartialRequiredBackups %s -> RemoveBackupLocal cleaning error", name)
+		}
+		b.dst = prevDst
+		log.Info().Msgf("CleanPartialRequiredBackups %s deleted", name)
 	}
 	return nil
 }

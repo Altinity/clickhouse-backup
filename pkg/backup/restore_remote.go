@@ -326,7 +326,7 @@ func (b *Backuper) restoreFromRemoteStreaming(backupName, tablePattern string, d
 	}()
 	//clean partially downloaded requiredBackup
 	if remoteBackup.RequiredBackup != "" {
-		if err = b.cleanPartialRequiredBackup(ctx, disks, backupName); err != nil {
+		if err = b.cleanPartialRequiredBackup(ctx, disks, backupName, remoteBackup.RequiredBackup); err != nil {
 			return pkgerrors.Wrap(err, "cleanPartialRequiredBackup")
 		}
 	}

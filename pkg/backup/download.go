@@ -482,7 +482,7 @@ func (b *Backuper) downloadEpilogue(ctx context.Context, backupName string, remo
 
 	//clean partially downloaded requiredBackup
 	if remoteBackup.RequiredBackup != "" {
-		if err = b.cleanPartialRequiredBackup(ctx, disks, remoteBackup.BackupName); err != nil {
+		if err = b.cleanPartialRequiredBackup(ctx, disks, remoteBackup.BackupName, remoteBackup.RequiredBackup); err != nil {
 			return errors.Wrap(err, "cleanPartialRequiredBackup")
 		}
 	}

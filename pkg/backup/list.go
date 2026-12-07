@@ -358,6 +358,8 @@ func (b *Backuper) CollectLocalBackups(ctx context.Context, ptype string) ([]Bac
 	return backupInfos, nil
 }
 
+const brokenMetadataNotFound = "broken metadata.json not found"
+
 // GetLocalBackups - return slice of all backups stored locally
 func (b *Backuper) GetLocalBackups(ctx context.Context, disks []clickhouse.Disk) ([]LocalBackup, []clickhouse.Disk, error) {
 	var err error
@@ -451,7 +453,7 @@ func (b *Backuper) GetLocalBackups(ctx context.Context, disks []clickhouse.Disk)
 					if !os.IsNotExist(err) {
 						log.Warn().Msgf("list can't read %s error: %s", backupMetafilePath, err)
 					}
-					result = addBrokenBackupIfNotExists(result, name, info, "broken metadata.json not found")
+					result = addBrokenBackupIfNotExists(result, name, info, brokenMetadataNotFound)
 					continue
 				}
 				var backupMetadata metadata.BackupMetadata
