@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -225,7 +226,7 @@ func (api *APIServer) registerHTTPHandlers() *http.Server {
 	r := mux.NewRouter()
 	r.Use(api.basicAuthMiddleware)
 	r.NotFoundHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		api.writeError(w, http.StatusNotFound, r.URL.Path, errors.Errorf("%s %s 404 Not Found", r.Method, r.URL))
+		api.writeError(w, http.StatusNotFound, r.URL.Path, errors.Errorf("%s %s 404 Not Found", r.Method, r.URL.Path))
 	})
 	r.MethodNotAllowedHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		api.writeError(w, http.StatusMethodNotAllowed, r.URL.Path, errors.Errorf("405 Method %s Not Allowed", r.Method))
@@ -314,8 +315,13 @@ func (api *APIServer) basicAuthMiddleware(next http.Handler) http.Handler {
 		if p, exist := query["pass"]; exist {
 			pass = p[0]
 		}
-		if (user != api.GetConfig().API.Username) || (pass != api.GetConfig().API.Password) {
-			log.Warn().Msgf("%s %s Authorization failed %s:%s", r.Method, r.URL, user, pass)
+		// one config snapshot, so a concurrent config reload can't mix the old username with the new password
+		apiCfg := api.GetConfig().API
+		userOK := subtle.ConstantTimeCompare([]byte(user), []byte(apiCfg.Username)) == 1
+		passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(apiCfg.Password)) == 1
+		if !userOK || !passOK {
+			// never log the password, and log only the path, because the query string can carry ?pass=
+			log.Warn().Msgf("%s %s Authorization failed for user %q", r.Method, r.URL.Path, user)
 			w.Header().Set("WWW-Authenticate", "Basic realm=\"Provide username and password\"")
 			w.WriteHeader(http.StatusUnauthorized)
 			if _, err := w.Write([]byte("401 Unauthorized\n")); err != nil {
