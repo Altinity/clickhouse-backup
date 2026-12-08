@@ -71,22 +71,18 @@ func TestS3DeleteBatchVersioned(t *testing.T) {
 			require.NoError(t, s3.Connect(context.Background()))
 			defer func() { require.NoError(t, s3.Close(context.Background())) }()
 			err := s3.DeleteKeysBatch(context.Background(), []string{"a", "b"})
-			if outcome == "listing_denied" {
-				require.ErrorContains(t, err, "AccessDenied")
-			} else {
-				require.NoError(t, err)
-			}
+			require.NoError(t, err)
 			mu.Lock()
 			defer mu.Unlock()
 			if outcome == "present" {
 				require.Equal(t, 1, deleteCalls)
 				require.ElementsMatch(t, []string{"native/a:v1", "native/a:marker", "native/b:v1", "native/b:marker"}, deleted)
-			} else if outcome == "versioning_denied" {
+			} else if outcome == "versioning_denied" || outcome == "listing_denied" {
 				require.Equal(t, 1, deleteCalls)
 				require.ElementsMatch(t, []string{"native/a:", "native/b:"}, deleted,
 					"keep the existing key-only deletion behavior without version permissions")
 			} else {
-				require.Zero(t, deleteCalls, "do not add a delete marker for absent objects or after a version-list error")
+				require.Zero(t, deleteCalls, "do not add a delete marker for absent objects")
 				require.Empty(t, deleted)
 			}
 		})

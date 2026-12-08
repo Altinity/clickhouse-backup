@@ -49,6 +49,10 @@ func readEmbeddedObjectKeys(reader io.ReadCloser, name string, emit func(string)
 	return nil
 }
 
+// deleteEmbeddedFiles reads at most concurrency pointers at once and deletes
+// their keys in batches of batchSize. Readers share one batch under a mutex,
+// so a reader that fills it waits for the deletion: this bounds memory and
+// throttles reads to the deletion rate.
 func deleteEmbeddedFiles(ctx context.Context, concurrency, batchSize int,
 	walk func(context.Context, func(string) error) error,
 	read func(context.Context, string, func(string) error) error,
@@ -57,83 +61,50 @@ func deleteEmbeddedFiles(ctx context.Context, concurrency, batchSize int,
 	if concurrency < 1 || batchSize < 1 {
 		return errors.New("embedded deletion concurrency and batch size must be positive")
 	}
-	g, ctx := errgroup.WithContext(ctx)
-	files := make(chan string, concurrency)
-	keys := make(chan string, batchSize)
-	g.Go(func() error {
-		defer close(files)
-		return walk(ctx, func(name string) error {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case files <- name:
-				return nil
-			}
-		})
-	})
-	var readers sync.WaitGroup
-	readers.Add(concurrency)
-	for i := 0; i < concurrency; i++ {
-		g.Go(func() error {
-			defer readers.Done()
-			for {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case name, ok := <-files:
-					if !ok {
-						return nil
-					}
-					if err := read(ctx, name, func(key string) error {
-						select {
-						case <-ctx.Done():
-							return ctx.Err()
-						case keys <- key:
-							return nil
-						}
-					}); err != nil {
-						return err
-					}
-				}
-			}
-		})
-	}
-	g.Go(func() error {
-		readers.Wait()
-		close(keys)
-		return nil
-	})
-	g.Go(func() error {
-		batch := make([]string, 0, batchSize)
-		flush := func() error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if len(batch) == 0 {
-				return nil
-			}
-			if err := deleteBatch(ctx, batch); err != nil {
-				return err
-			}
-			batch = batch[:0]
+	// Cancel in-flight readers as soon as walk fails, without failing the group itself.
+	readCtx, cancelReaders := context.WithCancel(ctx)
+	defer cancelReaders()
+	g, gCtx := errgroup.WithContext(readCtx)
+	g.SetLimit(concurrency)
+	var mu sync.Mutex
+	batch := make([]string, 0, batchSize)
+	emitKey := func(key string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if err := gCtx.Err(); err != nil {
+			return err
+		}
+		batch = append(batch, key)
+		if len(batch) < batchSize {
 			return nil
 		}
-		for {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case key, ok := <-keys:
-				if !ok {
-					return flush()
-				}
-				batch = append(batch, key)
-				if len(batch) == batchSize {
-					if err := flush(); err != nil {
-						return err
-					}
-				}
-			}
+		err := deleteBatch(gCtx, batch)
+		batch = batch[:0]
+		return err
+	}
+	// walk calls emit synchronously, so g.Go is never called after g.Wait.
+	walkErr := walk(gCtx, func(name string) error {
+		if err := gCtx.Err(); err != nil {
+			return err
 		}
+		g.Go(func() error {
+			return read(gCtx, name, emitKey)
+		})
+		return nil
 	})
-	return g.Wait()
+	if walkErr != nil {
+		cancelReaders()
+	}
+	// A reader error is the root cause unless it is only the cancellation caused by walkErr.
+	if err := g.Wait(); err != nil && (walkErr == nil || !errors.Is(err, context.Canceled)) {
+		return err
+	}
+	if walkErr != nil {
+		return walkErr
+	}
+	// gCtx is canceled once Wait returns, delete the last partial batch with ctx.
+	if len(batch) == 0 {
+		return nil
+	}
+	return deleteBatch(ctx, batch)
 }

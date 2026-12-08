@@ -220,3 +220,26 @@ func TestDeleteEmbeddedFilesCancellation(t *testing.T) {
 		t.Fatal("canceled deletion did not release all workers")
 	}
 }
+
+func TestDeleteEmbeddedFilesWalkErrorCancelsReaders(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	walkErr := errors.New("walk failed")
+	started := make(chan struct{})
+	err := deleteEmbeddedFiles(ctx, 2, 5,
+		func(ctx context.Context, emit func(string) error) error {
+			if err := emit("0"); err != nil {
+				return err
+			}
+			<-started
+			return walkErr
+		},
+		func(ctx context.Context, name string, emit func(string) error) error {
+			close(started)
+			<-ctx.Done()
+			return ctx.Err()
+		},
+		func(ctx context.Context, keys []string) error { return errors.New("unexpected delete") })
+	require.ErrorIs(t, err, walkErr)
+	require.NoError(t, ctx.Err(), "readers must be canceled by the walk error, not by the test timeout")
+}
