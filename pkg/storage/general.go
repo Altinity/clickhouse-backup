@@ -374,7 +374,10 @@ func (bd *BackupDestination) BackupList(ctx context.Context, parseMetadata bool,
 				lastModified = f.LastModified()
 				return io.EOF // stop after first entry
 			})
-			_ = walkErr // Walk returns io.EOF, that's fine
+			// io.EOF only stops the walk, any other error means we don't know whether the backup exists, https://github.com/Altinity/clickhouse-backup/issues/1706
+			if walkErr != nil && !errors.Is(walkErr, io.EOF) {
+				return nil, errors.Wrap(walkErr, "BackupList bd.Walk")
+			}
 			if !found {
 				return []Backup{}, nil
 			}
@@ -497,8 +500,9 @@ func (bd *BackupDestination) BackupList(ctx context.Context, parseMetadata bool,
 		result = append(result, goodBackup)
 		return nil
 	})
+	// partial list looks like "backup is absent" for callers and truncates the metadata cache, https://github.com/Altinity/clickhouse-backup/issues/1706
 	if err != nil {
-		log.Warn().Msgf("BackupList bd.Walk return error: %v", err)
+		return nil, errors.Wrap(err, "BackupList bd.Walk")
 	}
 	// sort by name for the same not parsed metadata.json
 	sort.SliceStable(result, func(i, j int) bool {

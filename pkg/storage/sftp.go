@@ -195,6 +195,10 @@ func (sftp *SFTP) WalkAbsolute(ctx context.Context, prefix string, recursive boo
 		walker := sftp.sftpClient.Walk(prefix)
 		for walker.Step() {
 			if err := walker.Err(); err != nil {
+				// absent prefix is an empty listing like on object storages, https://github.com/Altinity/clickhouse-backup/issues/1706
+				if walker.Path() == prefix && errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
 				return errors.Wrap(err, "SFTP WalkAbsolute walker.Err")
 			}
 			entry := walker.Stat()
@@ -219,6 +223,10 @@ func (sftp *SFTP) WalkAbsolute(ctx context.Context, prefix string, recursive boo
 		entries, err := sftp.sftpClient.ReadDir(prefix)
 		if err != nil {
 			sftp.Debug("[SFTP_DEBUG] Walk::NonRecursive::ReadDir %s return error %v", prefix, err)
+			// absent prefix is an empty listing like on object storages, https://github.com/Altinity/clickhouse-backup/issues/1706
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
 			return errors.Wrap(err, "SFTP WalkAbsolute ReadDir")
 		}
 		for _, entry := range entries {
