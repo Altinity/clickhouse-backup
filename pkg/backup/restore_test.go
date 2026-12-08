@@ -395,3 +395,26 @@ func TestApplyRestoreAlways(t *testing.T) {
 	b.applyRestoreAlways(&restoreRBAC, &restoreConfigs, &restoreNamedCollections)
 	assert.True(t, restoreConfigs)
 }
+
+// https://github.com/Altinity/clickhouse-backup/issues/1689
+func TestDropDatabaseQuery(t *testing.T) {
+	testCases := []struct {
+		name               string
+		onCluster          string
+		ignoreDependencies bool
+		version            int
+		liftSizeLimit      bool
+		expected           string
+	}{
+		{"20.3 has no SYNC and no settings", "", true, 20003000, false, "DROP DATABASE IF EXISTS `db`   "},
+		{"limit not lifted, ON CLUSTER with check_table_dependencies", "c", true, 22008021, false, "DROP DATABASE IF EXISTS `db`  ON CLUSTER 'c' SYNC SETTINGS check_table_dependencies=0"},
+		{"limit lifted on every host of the cluster", "c", false, 23012000, true, "DROP DATABASE IF EXISTS `db`  ON CLUSTER 'c' SYNC SETTINGS max_table_size_to_drop=0"},
+		{"limit lifted in the same SETTINGS clause as check_table_dependencies", "c", true, 24008014, true, "DROP DATABASE IF EXISTS `db`  ON CLUSTER 'c' SYNC SETTINGS check_table_dependencies=0, max_table_size_to_drop=0"},
+		{"limit not lifted on 24.8, after SETTING_CONSTRAINT_VIOLATION", "c", true, 24008014, false, "DROP DATABASE IF EXISTS `db`  ON CLUSTER 'c' SYNC SETTINGS check_table_dependencies=0"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, dropDatabaseQuery("db", tc.onCluster, tc.ignoreDependencies, tc.version, tc.liftSizeLimit))
+		})
+	}
+}

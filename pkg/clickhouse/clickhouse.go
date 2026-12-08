@@ -46,6 +46,8 @@ type ClickHouse struct {
 	// firstFreezeMu and firstFreezeDone serialize the first FREEZE query, see freezeQuery
 	firstFreezeMu   sync.Mutex
 	firstFreezeDone atomic.Bool
+	// dropSizeSettingDenied - a settings profile doesn't allow max_table_size_to_drop in the query, see DropWithoutSizeLimit
+	dropSizeSettingDenied atomic.Bool
 }
 
 // zerologSlogHandler adapts slog.Handler interface to write through zerolog.
@@ -1260,16 +1262,8 @@ func (ch *ClickHouse) addOnClusterToCreateDatabase(cluster string, query string)
 	return query
 }
 
-// DropOrDetachTable - drop ClickHouse table
-func (ch *ClickHouse) DropOrDetachTable(table Table, query, onCluster string, ignoreDependencies bool, version int, defaultDataPath string, useDetach bool, databaseEngine string) error {
-	var isAtomicOrReplicated bool
-	var err error
-	if databaseEngine == "" {
-		if databaseEngine, err = ch.GetDatabaseEngine(table.Database); err != nil {
-			return errors.Wrap(err, "DropOrDetachTable: get database engine")
-		}
-	}
-	isAtomicOrReplicated = strings.HasPrefix(databaseEngine, "Atomic") || strings.HasPrefix(databaseEngine, "Replicated")
+func dropOrDetachQuery(table Table, query, onCluster string, ignoreDependencies bool, version int, useDetach bool, databaseEngine string, liftSizeLimit bool) string {
+	isAtomicOrReplicated := strings.HasPrefix(databaseEngine, "Atomic") || strings.HasPrefix(databaseEngine, "Replicated")
 	kind := "TABLE"
 	if strings.HasPrefix(query, "CREATE DICTIONARY") {
 		kind = "DICTIONARY"
@@ -1292,18 +1286,66 @@ func (ch *ClickHouse) DropOrDetachTable(table Table, query, onCluster string, ig
 	if isAtomicOrReplicated {
 		dropQuery += " NO DELAY"
 	}
+	var settings []string
 	if ignoreDependencies {
-		dropQuery += " SETTINGS check_table_dependencies=0"
+		settings = append(settings, "check_table_dependencies=0")
 	}
-	if defaultDataPath != "" && !useDetach {
-		var f *os.File
-		var createErr error
-		if f, createErr = os.Create(path.Join(defaultDataPath, "/flags/force_drop_table")); createErr != nil {
-			return errors.WithStack(createErr)
+	if liftSizeLimit {
+		settings = append(settings, "max_table_size_to_drop=0")
+	}
+	if len(settings) > 0 {
+		dropQuery += " SETTINGS " + strings.Join(settings, ", ")
+	}
+	return dropQuery
+}
+
+// settingConstraintViolation - ClickHouse error code SETTING_CONSTRAINT_VIOLATION
+const settingConstraintViolation = 452
+
+// DropWithoutSizeLimit - run the DROP query from buildQuery without the max_table_size_to_drop limit.
+// The force_drop_table flag file lifts the limit only on this host, and ClickHouse removes it after the first table,
+// while DROP ... ON CLUSTER runs on every host and DROP DATABASE drops every table, so since 23.12 the query lifts the limit too,
+// unless a settings profile doesn't allow to change max_table_size_to_drop. The flag file is still created, ClickHouse without
+// https://github.com/ClickHouse/ClickHouse/pull/88812 doesn't pass the query setting to the inner table of a materialized view,
+// https://github.com/Altinity/clickhouse-backup/issues/1689
+func (ch *ClickHouse) DropWithoutSizeLimit(ctx context.Context, version int, defaultDataPath string, buildQuery func(liftSizeLimit bool) string) error {
+	if defaultDataPath != "" {
+		f, err := os.Create(path.Join(defaultDataPath, "/flags/force_drop_table"))
+		if err != nil {
+			return errors.Wrap(err, "create force_drop_table flag")
 		}
 		_ = f.Close()
 	}
-	if err = ch.Query(dropQuery); err != nil {
+	// max_table_size_to_drop is a query setting since 23.12
+	if version >= 23012000 && !ch.dropSizeSettingDenied.Load() {
+		err := ch.QueryContext(ctx, buildQuery(true))
+		var exception *clickhouse.Exception
+		if !errors.As(err, &exception) || exception.Code != settingConstraintViolation || !strings.Contains(exception.Message, "max_table_size_to_drop") {
+			return err
+		}
+		ch.dropSizeSettingDenied.Store(true)
+		log.Warn().Msgf("can't lift max_table_size_to_drop in the query, will use only flags/force_drop_table: %v", err)
+	}
+	return ch.QueryContext(ctx, buildQuery(false))
+}
+
+// DropOrDetachTable - drop ClickHouse table
+func (ch *ClickHouse) DropOrDetachTable(table Table, query, onCluster string, ignoreDependencies bool, version int, defaultDataPath string, useDetach bool, databaseEngine string) error {
+	var err error
+	if databaseEngine == "" {
+		if databaseEngine, err = ch.GetDatabaseEngine(table.Database); err != nil {
+			return errors.Wrap(err, "DropOrDetachTable: get database engine")
+		}
+	}
+	buildQuery := func(liftSizeLimit bool) string {
+		return dropOrDetachQuery(table, query, onCluster, ignoreDependencies, version, useDetach, databaseEngine, liftSizeLimit)
+	}
+	if useDetach {
+		err = ch.Query(buildQuery(false))
+	} else {
+		err = ch.DropWithoutSizeLimit(context.Background(), version, defaultDataPath, buildQuery)
+	}
+	if err != nil {
 		return errors.Wrap(err, "DropOrDetachTable: execute drop query")
 	}
 	return nil
