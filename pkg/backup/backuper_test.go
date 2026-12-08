@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/aws/smithy-go"
@@ -242,4 +243,63 @@ func TestPopulateBackupShardField(t *testing.T) {
 			},
 		)
 	}
+}
+
+func TestGetEmbeddedBackupLocationS3AuthorizationTokenFile(t *testing.T) {
+	const tokenFileErr = "s3->authorization_token_file only covers clickhouse-backup's own S3 requests"
+	newBackuper := func(tokenFile, embeddedBackupDisk string) *Backuper {
+		cfg := config.DefaultConfig()
+		cfg.General.RemoteStorage = "s3"
+		cfg.S3.Bucket = "bucket"
+		cfg.S3.Endpoint = "https://storage.example.com"
+		cfg.S3.ObjectDiskPath = "embedded"
+		cfg.S3.AuthorizationTokenFile = tokenFile
+		cfg.ClickHouse.EmbeddedBackupDisk = embeddedBackupDisk
+		return NewBackuper(cfg)
+	}
+	ctx := context.Background()
+
+	t.Run("token file without credentials", func(t *testing.T) {
+		t.Setenv("AWS_ACCESS_KEY_ID", "")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+		_, err := newBackuper("/var/run/secrets/s3/token", "").getEmbeddedBackupLocation(ctx, "backup")
+		if err == nil || !strings.Contains(err.Error(), tokenFileErr) || strings.Contains(err.Error(), "s3->access_key") {
+			t.Fatalf("expected %q error, got: %v", tokenFileErr, err)
+		}
+		// restore of a backup with the `embedded` tag runs restoreEmbedded regardless of use_embedded_backup_restore
+		err = newBackuper("/var/run/secrets/s3/token", "").restoreEmbedded(ctx, "backup", false, false, 0, nil, nil)
+		if err == nil || !strings.Contains(err.Error(), tokenFileErr) {
+			t.Fatalf("expected %q error from restoreEmbedded, got: %v", tokenFileErr, err)
+		}
+	})
+	t.Run("token file with AWS_ACCESS_KEY_ID", func(t *testing.T) {
+		t.Setenv("AWS_ACCESS_KEY_ID", "env_key")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "env_secret")
+		location, err := newBackuper("/var/run/secrets/s3/token", "").getEmbeddedBackupLocation(ctx, "backup")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if expected := "S3('https://storage.example.com/bucket/embedded/backup/','env_key','env_secret')"; location != expected {
+			t.Fatalf("expected %s, got %s", expected, location)
+		}
+	})
+	t.Run("token file with embedded_backup_disk", func(t *testing.T) {
+		t.Setenv("AWS_ACCESS_KEY_ID", "")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+		location, err := newBackuper("/var/run/secrets/s3/token", "backups_s3").getEmbeddedBackupLocation(ctx, "backup")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if expected := "Disk('backups_s3','backup')"; location != expected {
+			t.Fatalf("expected %s, got %s", expected, location)
+		}
+	})
+	t.Run("without token file", func(t *testing.T) {
+		t.Setenv("AWS_ACCESS_KEY_ID", "")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+		_, err := newBackuper("", "").getEmbeddedBackupLocation(ctx, "backup")
+		if err == nil || !strings.Contains(err.Error(), "provide s3->access_key and s3->secret_key") || strings.Contains(err.Error(), tokenFileErr) {
+			t.Fatalf("expected the access_key error, got: %v", err)
+		}
+	})
 }

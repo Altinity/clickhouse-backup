@@ -272,6 +272,10 @@ func (b *Backuper) connectCloudSourceS3(ctx context.Context, opts *RestoreCloudO
 		accessKey, secretKey = os.Getenv("AWS_ACCESS_KEY_ID"), os.Getenv("AWS_SECRET_ACCESS_KEY")
 	}
 	if accessKey == "" || secretKey == "" {
+		// the bearer token covers only the requests of clickhouse-backup itself, see https://github.com/Altinity/clickhouse-backup/issues/1705
+		if s3cfg.AssumeRoleARN == "" && s3cfg.AuthorizationTokenFile != "" {
+			return nil, errors.New("s3->authorization_token_file only covers clickhouse-backup's own S3 requests, RESTORE ... FROM S3(...) is executed by clickhouse-server, which needs its own credentials: set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY environment variables or use a config without authorization_token_file")
+		}
 		if s3cfg.AssumeRoleARN == "" {
 			return nil, errors.New("provide s3->access_key and s3->secret_key in config, AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY environment variables, or s3->assume_role_arn for keyless IAM role access, RESTORE ... FROM S3(...) requires explicit credentials or extra_credentials(role_arn='...')")
 		}

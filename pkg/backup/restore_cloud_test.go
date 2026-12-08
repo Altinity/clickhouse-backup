@@ -3,10 +3,16 @@ package backup
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/Altinity/clickhouse-backup/v2/pkg/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -257,6 +263,55 @@ func TestCloudUnsupportedRestoreRemoteOptions(t *testing.T) {
 		[]string{"--restore-table-mapping", "--schema", "--streaming"},
 		cloudUnsupportedRestoreRemoteOptions(nil, []string{"t1:t2"}, nil, true, false, false, false, false, false, false, false, false, false, false, false, false, true),
 	)
+}
+
+func TestConnectCloudSourceS3AuthorizationTokenFile(t *testing.T) {
+	const tokenFileErr = "s3->authorization_token_file only covers clickhouse-backup's own S3 requests"
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(tokenFile, []byte("token"), 0600))
+	newBackuper := func(tokenFile string) *Backuper {
+		cfg := config.DefaultConfig()
+		cfg.General.RemoteStorage = "s3"
+		cfg.S3.Bucket = "bucket"
+		cfg.S3.Endpoint = server.URL
+		cfg.S3.ForcePathStyle = true
+		cfg.S3.DisableCertVerification = true
+		cfg.S3.AuthorizationTokenFile = tokenFile
+		return NewBackuper(cfg)
+	}
+	opts := &RestoreCloudOptions{Prefix: "backup"}
+
+	t.Run("token file without credentials", func(t *testing.T) {
+		t.Setenv("AWS_ACCESS_KEY_ID", "")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+		_, err := newBackuper(tokenFile).connectCloudSourceS3(context.Background(), opts, "backup")
+		require.ErrorContains(t, err, tokenFileErr)
+		require.NotContains(t, err.Error(), "s3->access_key")
+	})
+	t.Run("token file with AWS_ACCESS_KEY_ID", func(t *testing.T) {
+		t.Setenv("AWS_ACCESS_KEY_ID", "env_key")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "env_secret")
+		source, err := newBackuper(tokenFile).connectCloudSourceS3(context.Background(), opts, "backup")
+		require.NoError(t, err)
+		defer source.close(context.Background())
+		require.Equal(t, fmt.Sprintf("S3('%s/bucket/backup', 'env_key', 'env_secret')", server.URL), source.restoreLocation("backup"))
+	})
+	t.Run("without token file", func(t *testing.T) {
+		t.Setenv("AWS_ACCESS_KEY_ID", "")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+		_, err := newBackuper("").connectCloudSourceS3(context.Background(), opts, "backup")
+		require.ErrorContains(t, err, "provide s3->access_key and s3->secret_key")
+		require.NotContains(t, err.Error(), tokenFileErr)
+	})
+	t.Run("azblob source", func(t *testing.T) {
+		_, err := newBackuper(tokenFile).connectCloudSourceAzblob(context.Background(), &RestoreCloudOptions{Prefix: "backup", Container: "container"}, "backup")
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "authorization_token_file")
+	})
 }
 
 type memCloudReader map[string]string

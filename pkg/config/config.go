@@ -283,6 +283,7 @@ type S3Config struct {
 	Region                  string            `yaml:"region" envconfig:"S3_REGION"`
 	ACL                     string            `yaml:"acl" envconfig:"S3_ACL"`
 	AssumeRoleARN           string            `yaml:"assume_role_arn" envconfig:"S3_ASSUME_ROLE_ARN"`
+	AuthorizationTokenFile  string            `yaml:"authorization_token_file" envconfig:"S3_AUTHORIZATION_TOKEN_FILE"`
 	ForcePathStyle          bool              `yaml:"force_path_style" envconfig:"S3_FORCE_PATH_STYLE"`
 	Path                    string            `yaml:"path" envconfig:"S3_PATH"`
 	ObjectDiskPath          string            `yaml:"object_disk_path" envconfig:"S3_OBJECT_DISK_PATH"`
@@ -705,6 +706,34 @@ func ParseDurationOrSeconds(value string) (time.Duration, error) {
 	return time.ParseDuration(value)
 }
 
+// validateS3AuthorizationTokenFile - the bearer token replaces SigV4 signing, so it can't be combined with other
+// credentials, and it must never be sent over plain HTTP, see https://github.com/Altinity/clickhouse-backup/issues/1705
+func validateS3AuthorizationTokenFile(cfg *Config) error {
+	s3cfg := &cfg.S3
+	if s3cfg.AuthorizationTokenFile == "" {
+		return nil
+	}
+	if s3cfg.AccessKey != "" || s3cfg.SecretKey != "" {
+		return errors.New("s3 `authorization_token_file` is not compatible with `access_key` and `secret_key`")
+	}
+	if s3cfg.AssumeRoleARN != "" {
+		return errors.New("s3 `authorization_token_file` is not compatible with `assume_role_arn`")
+	}
+	if os.Getenv("AWS_ROLE_ARN") != "" || os.Getenv("AWS_WEB_IDENTITY_TOKEN_FILE") != "" {
+		return errors.New("s3 `authorization_token_file` is not compatible with AWS_ROLE_ARN and AWS_WEB_IDENTITY_TOKEN_FILE environment variables")
+	}
+	if s3cfg.DisableSSL {
+		return errors.New("s3 `authorization_token_file` requires HTTPS and is not compatible with `disable_ssl: true`")
+	}
+	if strings.HasPrefix(strings.ToLower(s3cfg.Endpoint), "http://") {
+		return errors.Errorf("s3 `authorization_token_file` requires HTTPS and is not compatible with `endpoint: %s`", s3cfg.Endpoint)
+	}
+	if s3cfg.DisableCertVerification {
+		log.Warn().Msg("s3 `authorization_token_file` with `disable_cert_verification: true`, the bearer token is sent without verifying the server certificate")
+	}
+	return nil
+}
+
 func ValidateConfig(cfg *Config) error {
 	if cfg.General.RemoteStorage == "s3" {
 		if _, err := aws.ParseRetryMode(cfg.S3.RetryMode); err != nil {
@@ -727,6 +756,9 @@ func ValidateConfig(cfg *Config) error {
 			if _, err := ParseDurationOrSeconds(cfg.S3.Timeout); err != nil {
 				return errors.Wrap(err, "invalid s3 timeout")
 			}
+		}
+		if err := validateS3AuthorizationTokenFile(cfg); err != nil {
+			return err
 		}
 	}
 	if cfg.General.RemoteStorage == "gcs" && cfg.GCS.AllowMultipartUpload {
