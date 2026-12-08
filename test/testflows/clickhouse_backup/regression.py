@@ -81,6 +81,10 @@ def regression(self, local, stress=False, fips=True, fips_godebug="only"):
         "mysql": ("mysql",),
         "postgres": ("postgres",),
     }
+    # start clickhouse_backup_fips only when `--only` selects the FIPS feature (or no `--only` at all),
+    # run.sh runs every non-FIPS suite as a separate process with its own cluster
+    if self.only and not any(f.match("/clickhouse backup/FIPS 140-3 Compatibility") for f in self.only):
+        del nodes["clickhouse_backup_fips"]
 
     # Create per-process backup config dir to avoid races in parallel runs
     cwd = os.environ.get('CLICKHOUSE_TESTS_DIR') if os.environ.get('CLICKHOUSE_TESTS_DIR') else os.path.dirname(os.path.abspath(__file__))
