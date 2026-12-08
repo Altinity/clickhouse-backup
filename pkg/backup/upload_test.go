@@ -7,6 +7,7 @@ import (
 	"path"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/Altinity/clickhouse-backup/v2/pkg/clickhouse"
 	"github.com/Altinity/clickhouse-backup/v2/pkg/config"
@@ -170,6 +171,15 @@ func TestMarkDuplicatedPartsMovedBetweenDisks(t *testing.T) {
 	}, required)
 }
 
+type postUploadStatFile struct {
+	name string
+	size int64
+}
+
+func (f postUploadStatFile) Size() int64             { return f.size }
+func (f postUploadStatFile) Name() string            { return f.name }
+func (f postUploadStatFile) LastModified() time.Time { return time.Unix(1, 0) }
+
 type postUploadStatMock struct {
 	storage.RemoteStorage
 	attempts int
@@ -181,11 +191,21 @@ func (m *postUploadStatMock) StatFile(_ context.Context, key string) (storage.Re
 	if m.attempts <= len(m.errors) {
 		return nil, m.errors[m.attempts-1]
 	}
-	return rebaseMockFile{name: key, size: 42}, nil
+	return postUploadStatFile{name: key, size: 42}, nil
+}
+
+func newPostUploadStatBackuper(remote storage.RemoteStorage) *Backuper {
+	b := NewBackuper(&config.Config{
+		General: config.GeneralConfig{RemoteStorage: "s3", RetriesOnFailure: 2, RetriesDuration: time.Millisecond},
+		S3:      config.S3Config{CompressionFormat: "tar"},
+	})
+	b.dst = &storage.BackupDestination{RemoteStorage: remote}
+	return b
 }
 
 func TestStatUploadedFile(t *testing.T) {
 	missing := storage.NewErrNotFound("backup.tar")
+	transient := errors.New("connection reset by peer")
 	for _, tc := range []struct {
 		name     string
 		errors   []error
@@ -193,19 +213,59 @@ func TestStatUploadedFile(t *testing.T) {
 		attempts int
 	}{
 		{"visible after retry", []error{missing}, nil, 2},
+		{"not found then transient then visible", []error{missing, transient}, nil, 3},
 		{"budget exhausted", []error{missing, missing, missing}, missing, 3},
 		{"canceled", []error{context.Canceled}, context.Canceled, 1},
+		{"deadline exceeded", []error{context.DeadlineExceeded}, context.DeadlineExceeded, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b := NewBackuper(&config.Config{General: config.GeneralConfig{RetriesOnFailure: 2}})
 			remote := &postUploadStatMock{errors: tc.errors}
-			b.dst = &storage.BackupDestination{RemoteStorage: remote}
+			b := newPostUploadStatBackuper(remote)
 			file, err := b.statUploadedFile(context.Background(), "backup.tar")
-			require.ErrorIs(t, err, tc.wantErr)
 			require.Equal(t, tc.attempts, remote.attempts)
-			if tc.wantErr == nil {
-				require.EqualValues(t, 42, file.Size())
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				return
 			}
+			require.NoError(t, err)
+			require.EqualValues(t, 42, file.Size())
+		})
+	}
+}
+
+// a delayed stat must not upload the archive again, see https://github.com/Altinity/clickhouse-backup/issues/1679
+func TestUploadBackupRelatedDirStatDoesNotReupload(t *testing.T) {
+	missing := storage.NewErrNotFound("access.tar")
+	for _, tc := range []struct {
+		name     string
+		errors   []error
+		wantErr  bool
+		attempts int
+	}{
+		{"visible after retry", []error{missing}, false, 2},
+		{"budget exhausted", []error{missing, missing, missing}, true, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			localDir := t.TempDir()
+			require.NoError(t, os.WriteFile(path.Join(localDir, "users.sql"), []byte("CREATE USER test"), 0o644))
+			uploads := 0
+			origUpload := uploadCompressedStream
+			t.Cleanup(func() { uploadCompressedStream = origUpload })
+			uploadCompressedStream = func(*storage.BackupDestination, context.Context, string, []string, string, uint64) error {
+				uploads++
+				return nil
+			}
+			remote := &postUploadStatMock{errors: tc.errors}
+			b := newPostUploadStatBackuper(remote)
+			size, err := b.uploadBackupRelatedDir(context.Background(), localDir, path.Join(localDir, "*"), "backup/access.tar")
+			require.Equal(t, 1, uploads)
+			require.Equal(t, tc.attempts, remote.attempts)
+			if tc.wantErr {
+				require.ErrorIs(t, err, missing)
+				return
+			}
+			require.NoError(t, err)
+			require.EqualValues(t, 42, size)
 		})
 	}
 }

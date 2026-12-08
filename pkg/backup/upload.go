@@ -737,9 +737,12 @@ func (b *Backuper) uploadNamedCollections(ctx context.Context, backupName string
 	return b.uploadBackupRelatedDir(ctx, namedCollectionsBackupPath, namedCollectionsGlobPattern, remoteNamedCollectionsArchive)
 }
 
+// uploadCompressedStream is a variable to let tests count uploads without a real compression setup.
+var uploadCompressedStream = (*storage.BackupDestination).UploadCompressedStream
+
 // statUploadedFile verifies an archive without repeating a successful upload.
 func (b *Backuper) statUploadedFile(ctx context.Context, key string) (storage.RemoteFile, error) {
-	retry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), postUploadStatClassifier{b})
+	retry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), postUploadStatClassifier{b: b, key: key})
 	var file storage.RemoteFile
 	err := retry.RunCtx(ctx, func(ctx context.Context) error {
 		var err error
@@ -795,7 +798,7 @@ func (b *Backuper) uploadBackupRelatedDir(ctx context.Context, localBackupRelate
 	}
 	retry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), b)
 	err = retry.RunCtx(ctx, func(ctx context.Context) error {
-		return b.dst.UploadCompressedStream(ctx, localBackupRelatedDir, localFiles, destinationRemote, b.cfg.General.UploadMaxBytesPerSecond)
+		return uploadCompressedStream(b.dst, ctx, localBackupRelatedDir, localFiles, destinationRemote, b.cfg.General.UploadMaxBytesPerSecond)
 	})
 	if err != nil {
 		return 0, errors.Wrapf(err, "can't uploadBackupRelatedDir compressed %s", destinationRemote)
@@ -953,7 +956,7 @@ func (b *Backuper) uploadTableData(ctx context.Context, backupName string, delet
 					log.Debug().Msgf("start upload %d files to %s", len(localFiles), remoteDataFile)
 					retry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), b)
 					err := retry.RunCtx(ctx, func(ctx context.Context) error {
-						return b.dst.UploadCompressedStream(ctx, backupPath, localFiles, remoteDataFile, b.cfg.General.UploadMaxBytesPerSecond)
+						return uploadCompressedStream(b.dst, ctx, backupPath, localFiles, remoteDataFile, b.cfg.General.UploadMaxBytesPerSecond)
 					})
 					if err != nil {
 						log.Error().Msgf("UploadCompressedStream return error: %v", err)
