@@ -383,8 +383,7 @@ func (b *Backuper) cleanEmbeddedAndObjectDiskLocalIfSameRemoteNotPresent(ctx con
 	if !skip && !b.EmbeddedOnClusterWorker && (hasObjectDisks || (b.isEmbedded && b.cfg.ClickHouse.EmbeddedBackupDisk == "")) {
 		startTime := time.Now()
 		if deletedKeys, deleteErr := b.cleanBackupObjectDisks(ctx, backupName); deleteErr != nil {
-			log.Warn().Msgf("b.cleanBackupObjectDisks return error: %v", deleteErr)
-			return err
+			return errors.Wrap(deleteErr, "b.cleanBackupObjectDisks")
 		} else {
 			log.Info().Str("backup", backupName).Str("duration", utils.HumanizeDuration(time.Since(startTime))).Msgf("cleanBackupObjectDisks deleted %d keys", deletedKeys)
 		}
