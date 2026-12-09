@@ -697,8 +697,16 @@ func (s *S3) deleteKeys(ctx context.Context, keys []string) error {
 			g.Go(func() error {
 				identifiers, err := s.getObjectAllVersions(ctx, key)
 				if err != nil {
-					// If we can't list versions, try deleting without version ID
-					log.Warn().Msgf("S3 deleteKeys: can't get versions for %s: %v, will try without version", key, err)
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return ctxErr
+					}
+					if !isS3AccessDenied(err) {
+						// Expired token, 5xx, network error...: a key-only delete would only add a delete marker
+						// and leave every version behind, so fail and let the caller keep the backup catalog.
+						return errors.Wrapf(err, "S3 deleteKeys: can't get versions for %s", key)
+					}
+					// No s3:ListBucketVersions permission: keep the old key-only delete so delete still works.
+					log.Warn().Msgf("S3 deleteKeys: can't get versions for %s: %v, deleting without version, object versions will be left behind", key, err)
 					mu.Lock()
 					objectsToDelete = append(objectsToDelete, s3types.ObjectIdentifier{
 						Key: aws.String(key),
@@ -907,6 +915,12 @@ func (s *S3) isVersioningEnabled(ctx context.Context) bool {
 		return false
 	}
 	return output.Status == s3types.BucketVersioningStatusEnabled
+}
+
+// isS3AccessDenied reports whether err is an S3 AccessDenied API error (missing permission)
+func isS3AccessDenied(err error) bool {
+	var apiErr smithy.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode() == "AccessDenied"
 }
 
 // getObjectAllVersions returns ObjectIdentifier entries for every object version

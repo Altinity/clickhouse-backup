@@ -88,3 +88,55 @@ func TestS3DeleteBatchVersioned(t *testing.T) {
 		})
 	}
 }
+
+func TestS3DeleteBatchVersionedListingFails(t *testing.T) {
+	for _, outcome := range []string{"server_error", "expired_token", "canceled_context"} {
+		t.Run(outcome, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var mu sync.Mutex
+			var deleteCalls int
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Query().Has("versioning"):
+					_, _ = w.Write([]byte(`<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>`))
+				case r.Method == http.MethodGet && r.URL.Query().Has("versions"):
+					switch outcome {
+					case "server_error":
+						w.WriteHeader(http.StatusInternalServerError)
+						_, _ = w.Write([]byte(`<Error><Code>InternalError</Code><Message>boom</Message></Error>`))
+					case "expired_token":
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = w.Write([]byte(`<Error><Code>ExpiredToken</Code><Message>expired</Message></Error>`))
+					default:
+						cancel()
+						w.WriteHeader(http.StatusServiceUnavailable)
+					}
+				case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+					mu.Lock()
+					deleteCalls++
+					mu.Unlock()
+					_, _ = w.Write([]byte(`<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>`))
+				default:
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			s3 := &S3{Config: &config.S3Config{
+				Endpoint: server.URL, Region: "us-east-1", Bucket: "test-bucket",
+				AccessKey: "test-access-key", SecretKey: "test-secret-key", ForcePathStyle: true,
+				Path: "native", DeleteConcurrency: 2,
+			}}
+			require.NoError(t, s3.Connect(context.Background()))
+			defer func() { require.NoError(t, s3.Close(context.Background())) }()
+			err := s3.DeleteKeysBatch(ctx, []string{"a", "b"})
+			require.Error(t, err, "a failed version listing must not fall back to a key-only delete")
+			if outcome == "canceled_context" {
+				require.ErrorIs(t, err, context.Canceled)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			require.Zero(t, deleteCalls, "no DeleteObjects call, it would only add delete markers")
+		})
+	}
+}
