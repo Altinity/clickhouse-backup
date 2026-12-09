@@ -348,7 +348,7 @@ func (c *COS) PutFileAbsolute(ctx context.Context, key string, r io.ReadCloser, 
 // non-empty srcBucket - another COS bucket in the same region (e.g. ClickHouse object disk over COS),
 // MultiCopy internally switches to multipart copy for objects above the single-copy limit,
 // when the source is not really on COS (e.g. object disk over MinIO) MultiCopy fails and callers fall back to streaming
-func (c *COS) CopyObject(ctx context.Context, srcSize int64, srcBucket, srcKey, dstKey string) (int64, error) {
+func (c *COS) CopyObject(ctx context.Context, srcSize int64, srcBucket, srcKey, dstKey string, _ SSECustomer) (int64, error) {
 	srcHost := c.client.BaseURL.BucketURL.Host
 	if srcBucket != "" {
 		// bucket host format is <bucket>-<appid>.cos.<region>.myqcloud.com, take the regional suffix from our own bucket host

@@ -337,6 +337,17 @@ func (s *S3) sseCustomerParams() s3SSECustomerParams {
 	return p
 }
 
+// SSECustomerOf - SSE-C key of objects written through rs, empty for non-S3 storages and S3 without sse_customer_key
+func SSECustomerOf(rs RemoteStorage) SSECustomer {
+	if bd, ok := rs.(*BackupDestination); ok {
+		rs = bd.RemoteStorage
+	}
+	if s, ok := rs.(*S3); ok && s.Config.SSECustomerKey != "" {
+		return SSECustomer{Algorithm: s.Config.SSECustomerAlgorithm, Key: s.Config.SSECustomerKey, KeyMD5: s.Config.SSECustomerKeyMD5}
+	}
+	return SSECustomer{}
+}
+
 func (s *S3) requestPayer() s3types.RequestPayer {
 	if s.Config.RequestPayer != "" {
 		return s3types.RequestPayer(s.Config.RequestPayer)
@@ -390,10 +401,15 @@ func (s *S3) GetFileReaderWithLocalPath(ctx context.Context, key, localPath stri
 		partSize := s.calculatePartSize(remoteSize, 5*1024*1024)
 		log.Debug().Msgf("S3->GetFileReaderWithLocalPath: multipart download %s type=%s partSize=%d", key, multipartDownloadObjectType(s.Config.MultipartDownloadType), partSize)
 
+		sse := s.sseCustomerParams()
 		_, err = s.transferManager.DownloadObject(ctx, &transfermanager.DownloadObjectInput{
-			Bucket:   aws.String(s.Config.Bucket),
-			Key:      aws.String(path.Join(s.Config.Path, key)),
-			WriterAt: writer,
+			Bucket:               aws.String(s.Config.Bucket),
+			Key:                  aws.String(path.Join(s.Config.Path, key)),
+			WriterAt:             writer,
+			RequestPayer:         tmtypes.RequestPayer(s.Config.RequestPayer),
+			SSECustomerAlgorithm: sse.SSECustomerAlgorithm,
+			SSECustomerKey:       sse.SSECustomerKey,
+			SSECustomerKeyMD5:    sse.SSECustomerKeyMD5,
 		}, func(o *transfermanager.Options) {
 			o.Concurrency = s.Concurrency
 			o.PartSizeBytes = partSize
@@ -579,6 +595,10 @@ func (s *S3) putFileMultipartCRC32(ctx context.Context, s3MultipartAPIClient s3M
 				Body:              bytes.NewReader(buf[:n]),
 				ChecksumAlgorithm: s3types.ChecksumAlgorithmCrc32,
 				ChecksumCRC32:     aws.String(base64.StdEncoding.EncodeToString(h.Sum(nil))),
+				// SSE-C: every UploadPart must repeat the customer key the upload was initiated with
+				SSECustomerAlgorithm: putParams.SSECustomerAlgorithm,
+				SSECustomerKey:       putParams.SSECustomerKey,
+				SSECustomerKeyMD5:    putParams.SSECustomerKeyMD5,
 			}
 			if s.Config.RequestPayer != "" {
 				uploadParams.RequestPayer = s3types.RequestPayer(s.Config.RequestPayer)
@@ -599,12 +619,20 @@ func (s *S3) putFileMultipartCRC32(ctx context.Context, s3MultipartAPIClient s3M
 		}
 	}
 
-	if _, completeErr := s3MultipartAPIClient.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+	completeParams := &s3.CompleteMultipartUploadInput{
 		Bucket:          putParams.Bucket,
 		Key:             putParams.Key,
 		UploadId:        uploadID,
 		MultipartUpload: &s3types.CompletedMultipartUpload{Parts: parts},
-	}); completeErr != nil {
+		// required for SSE-C objects created with a checksum algorithm
+		SSECustomerAlgorithm: putParams.SSECustomerAlgorithm,
+		SSECustomerKey:       putParams.SSECustomerKey,
+		SSECustomerKeyMD5:    putParams.SSECustomerKeyMD5,
+	}
+	if s.Config.RequestPayer != "" {
+		completeParams.RequestPayer = s3types.RequestPayer(s.Config.RequestPayer)
+	}
+	if _, completeErr := s3MultipartAPIClient.CompleteMultipartUpload(ctx, completeParams); completeErr != nil {
 		return abort(errors.Wrap(completeErr, "S3 putFileMultipartCRC32 CompleteMultipartUpload"))
 	}
 	return nil
@@ -1049,7 +1077,7 @@ func s3CopySource(srcBucket, srcKey string) string {
 }
 
 // CopyObject server-side copy from srcBucket/srcKey to s.Config.Bucket/dstKey, both keys are absolute inside the bucket
-func (s *S3) CopyObject(ctx context.Context, srcSize int64, srcBucket, srcKey, dstKey string) (int64, error) {
+func (s *S3) CopyObject(ctx context.Context, srcSize int64, srcBucket, srcKey, dstKey string, srcSSEC SSECustomer) (int64, error) {
 	log.Debug().Msgf("S3->CopyObject %s/%s -> %s/%s", srcBucket, srcKey, s.Config.Bucket, dstKey)
 	// just copy object without multipart
 	if srcSize < 5*1024*1024*1024 || strings.Contains(s.Config.Endpoint, "storage.googleapis.com") {
@@ -1060,6 +1088,11 @@ func (s *S3) CopyObject(ctx context.Context, srcSize int64, srcBucket, srcKey, d
 			StorageClass: s3types.StorageClass(strings.ToUpper(s.Config.StorageClass)),
 		}
 		s.enrichCopyObjectParams(params)
+		if srcSSEC.Key != "" {
+			params.CopySourceSSECustomerAlgorithm = aws.String(srcSSEC.Algorithm)
+			params.CopySourceSSECustomerKey = aws.String(srcSSEC.Key)
+			params.CopySourceSSECustomerKeyMD5 = aws.String(srcSSEC.KeyMD5)
+		}
 		_, err := s.client.CopyObject(ctx, params)
 		if err != nil {
 			return 0, errors.Wrapf(err, "S3->CopyObject %s/%s -> %s/%s return error", srcBucket, srcKey, s.Config.Bucket, dstKey)
@@ -1092,6 +1125,7 @@ func (s *S3) CopyObject(ctx context.Context, srcSize int64, srcBucket, srcKey, d
 
 	var mu sync.Mutex
 	var parts []s3types.CompletedPart
+	sse := s.sseCustomerParams()
 
 	// Copy each part of the object
 	for partNumber := int64(1); partNumber <= numParts; partNumber++ {
@@ -1112,6 +1146,15 @@ func (s *S3) CopyObject(ctx context.Context, srcSize int64, srcBucket, srcKey, d
 				CopySourceRange: aws.String(fmt.Sprintf("bytes=%d-%d", start, end-1)),
 				UploadId:        uploadID,
 				PartNumber:      aws.Int32(currentPartNumber),
+				// SSE-C: every part must repeat the customer key the upload was initiated with
+				SSECustomerAlgorithm: sse.SSECustomerAlgorithm,
+				SSECustomerKey:       sse.SSECustomerKey,
+				SSECustomerKeyMD5:    sse.SSECustomerKeyMD5,
+			}
+			if srcSSEC.Key != "" {
+				uploadPartParams.CopySourceSSECustomerAlgorithm = aws.String(srcSSEC.Algorithm)
+				uploadPartParams.CopySourceSSECustomerKey = aws.String(srcSSEC.Key)
+				uploadPartParams.CopySourceSSECustomerKeyMD5 = aws.String(srcSSEC.KeyMD5)
 			}
 			if s.Config.RequestPayer != "" {
 				uploadPartParams.RequestPayer = s3types.RequestPayer(s.Config.RequestPayer)
@@ -1158,6 +1201,10 @@ func (s *S3) CopyObject(ctx context.Context, srcSize int64, srcBucket, srcKey, d
 		Key:             aws.String(dstKey),
 		UploadId:        uploadID,
 		MultipartUpload: &s3types.CompletedMultipartUpload{Parts: parts},
+		// required for SSE-C multipart uploads
+		SSECustomerAlgorithm: sse.SSECustomerAlgorithm,
+		SSECustomerKey:       sse.SSECustomerKey,
+		SSECustomerKeyMD5:    sse.SSECustomerKeyMD5,
 	}
 	if s.Config.RequestPayer != "" {
 		completeMultipartUploadParams.RequestPayer = s3types.RequestPayer(s.Config.RequestPayer)
