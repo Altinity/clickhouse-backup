@@ -91,19 +91,19 @@ func TestS3SSECBackupStorageMultipart(t *testing.T) {
 		r.NoError(err, out)
 	}
 
-	env.queryWithNoError(t, r, "DROP DATABASE IF EXISTS "+dbName+" SYNC")
+	r.NoError(env.dropDatabase(dbName, true))
 	env.queryWithNoError(t, r, "CREATE DATABASE "+dbName)
-	env.queryWithNoError(t, r, "CREATE TABLE "+dbName+".data (id UInt64, payload String) ENGINE=MergeTree() ORDER BY id")
-	// ~20MiB of incompressible data, the uploaded archive is several 5MiB parts
-	env.queryWithNoError(t, r, "INSERT INTO "+dbName+".data SELECT number, randomString(1024) FROM numbers(20000)")
+	env.queryWithNoError(t, r, "CREATE TABLE "+dbName+".data (id UInt64, payload UInt64) ENGINE=MergeTree() ORDER BY id")
+	// ~16MiB of incompressible data, the uploaded archive is several 5MiB parts; rand64 instead of randomString (20.5+) for old versions
+	env.queryWithNoError(t, r, "INSERT INTO "+dbName+".data SELECT number, rand64() FROM numbers(2000000)")
 
 	runWithSSEC("create_remote --tables=" + dbName + ".* " + backupName)
 	runWithSSEC("delete local " + backupName)
-	env.queryWithNoError(t, r, "DROP DATABASE "+dbName+" SYNC")
+	r.NoError(env.dropDatabase(dbName, false))
 	runWithSSEC("restore_remote " + backupName)
-	env.checkCount(r, 1, 20000, "SELECT count() FROM "+dbName+".data")
+	env.checkCount(r, 1, 2000000, "SELECT count() FROM "+dbName+".data")
 
 	runWithSSEC("delete local " + backupName)
 	runWithSSEC("delete remote " + backupName)
-	env.queryWithNoError(t, r, "DROP DATABASE "+dbName+" SYNC")
+	r.NoError(env.dropDatabase(dbName, false))
 }
