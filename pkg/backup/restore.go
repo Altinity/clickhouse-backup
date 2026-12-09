@@ -806,6 +806,16 @@ func (b *Backuper) restoreRBAC(ctx context.Context, backupName string, disks []c
 		return errors.Wrap(err, "restoreRBACResolveAllConflicts")
 	}
 
+	// both local directory and in keeper. Ignore duplicate RBAC objects
+	// https://github.com/Altinity/clickhouse-backup/issues/1666
+	if hasLocalUserDirectory != hasReplicatedUserDirectory {
+		duplicatedSQLFiles, findErr := b.findRBACSQLFilesDuplicatedInKeeperDump(sqlFiles, jsonLFiles)
+		if findErr != nil {
+			return errors.Wrap(findErr, "findRBACSQLFilesDuplicatedInKeeperDump")
+		}
+		ignoredSQLFiles = append(ignoredSQLFiles, duplicatedSQLFiles...)
+	}
+
 	if hasLocalUserDirectory {
 		// https://github.com/Altinity/clickhouse-backup/issues/1013
 		skipPatterns := append([]string{"*.jsonl"}, ignoredSQLFiles...)
@@ -1045,15 +1055,12 @@ func (b *Backuper) isRBACExists(ctx context.Context, kind string, name string, a
 	return false, "", nil
 }
 
-// https://github.com/Altinity/clickhouse-backup/issues/930
-var needQuoteRBACRE = regexp.MustCompile(`[^0-9a-zA-Z_]`)
-
 func (b *Backuper) dropExistsRBAC(ctx context.Context, kind string, name string, accessPath string, rbacType string, rbacObjectIds []string, k *keeper.Keeper) error {
 	//sql
 	if rbacType == "sql" {
-		// https://github.com/Altinity/clickhouse-backup/issues/930
-		if needQuoteRBACRE.MatchString(name) && !strings.HasPrefix(name, "`") && !strings.HasPrefix(name, `"`) && !strings.HasPrefix(name, "'") && !strings.Contains(name, " ON ") {
-			name = "`" + name + "`"
+		// https://github.com/Altinity/clickhouse-backup/issues/930, policy name from detectRBACObject is already quoted
+		if kind != "ROW POLICY" && kind != "MASKING POLICY" {
+			name = quoteRBACIdentifier(name)
 		}
 		dropSQL := fmt.Sprintf("DROP %s IF EXISTS %s", kind, name)
 		if err := b.ch.QueryContext(ctx, dropSQL); err != nil {
@@ -1122,12 +1129,8 @@ func (b *Backuper) detectRBACObject(sql string) (string, string, error) {
 	for prefix, k := range prefixes {
 		if strings.HasPrefix(sql, prefix) {
 			kind = k
-			// Extract the name from the SQL query.
-			if semicolonIdx := strings.Index(sql, ";"); semicolonIdx >= 0 {
-				name = strings.TrimSpace(strings.TrimPrefix(sql[:semicolonIdx], prefix))
-			} else {
-				name = strings.TrimSpace(strings.TrimPrefix(sql, prefix))
-			}
+			// Extract the name from the SQL query, back quoted name can contain `;`
+			name = strings.TrimSpace(strings.TrimPrefix(sql, prefix))
 			break
 		}
 	}
@@ -1137,22 +1140,73 @@ func (b *Backuper) detectRBACObject(sql string) (string, string, error) {
 		detectErr = errors.Errorf("unable to detect RBAC object kind from SQL query: %s", sql)
 		return kind, name, detectErr
 	}
-	names := strings.SplitN(name, " ", 2)
-	if len(names) > 1 && strings.HasPrefix(names[1], "ON ") {
-		names = strings.SplitN(name, " ", 4)
-		name = strings.Join(names[0:3], " ")
-	} else {
-		name = names[0]
+	name, rest := cutRBACIdentifier(name)
+	// policy name is `<short_name> ON [<database>.]<table>`, the same as system.row_policies.name
+	// and keeper name index, look src/Access/Common/RowPolicyDefs.cpp RowPolicyName::toString
+	if (kind == "ROW POLICY" || kind == "MASKING POLICY") && name != "" && strings.HasPrefix(rest, " ON ") {
+		table, rest := cutRBACIdentifier(strings.TrimPrefix(rest, " ON "))
+		name = quoteRBACIdentifier(name) + " ON "
+		if strings.HasPrefix(rest, ".") {
+			name += quoteRBACIdentifier(table) + "."
+			table, _ = cutRBACIdentifier(strings.TrimPrefix(rest, "."))
+		}
+		if table == "*" {
+			name += table
+		} else {
+			name += quoteRBACIdentifier(table)
+		}
 	}
-	if kind != "ROW POLICY" && kind != "MASKING POLICY" {
-		name = strings.Trim(name, "`")
-	}
-	name = strings.TrimSpace(name)
 	if name == "" {
 		detectErr = errors.Errorf("unable to detect RBAC object name from SQL query: %s", sql)
 		return kind, name, detectErr
 	}
 	return kind, name, detectErr
+}
+
+// cutRBACIdentifier - cut one identifier from the beginning of sql, returns it unquoted and the rest of sql,
+// clickhouse-server writes it with backQuoteIfNeed, look src/IO/WriteHelpers.h writeAnyQuotedString
+func cutRBACIdentifier(sql string) (string, string) {
+	if !strings.HasPrefix(sql, "`") {
+		if end := strings.IndexAny(sql, " .;\n"); end >= 0 {
+			return sql[:end], sql[end:]
+		}
+		return sql, ""
+	}
+	var identifier strings.Builder
+	for i := 1; i < len(sql); i++ {
+		switch sql[i] {
+		case '`':
+			return identifier.String(), sql[i+1:]
+		case '\\':
+			if i+1 < len(sql) {
+				i++
+				if unescaped, isExists := rbacUnescapeChars[sql[i]]; isExists {
+					identifier.WriteByte(unescaped)
+					continue
+				}
+			}
+		}
+		identifier.WriteByte(sql[i])
+	}
+	return identifier.String(), ""
+}
+
+var rbacUnescapeChars = map[byte]byte{'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t', '0': 0}
+
+var rbacBareIdentifierRE = regexp.MustCompile(`^[a-zA-Z_][0-9a-zA-Z_]*$`)
+
+// rbacQuotedKeywords - identifiers which clickhouse-server back quotes, look src/IO/WriteHelpers.cpp writeProbablyQuotedStringImpl
+var rbacQuotedKeywords = map[string]struct{}{
+	"inf": {}, "infinity": {}, "nan": {}, "true": {}, "false": {}, "null": {}, "distinct": {}, "all": {}, "some": {}, "table": {}, "select": {},
+	"cube": {}, "rollup": {}, "recursive": {}, "from": {}, "top": {}, "values": {}, "not": {}, "as": {}, "interval": {}, "strict": {},
+}
+
+// quoteRBACIdentifier - same as backQuoteIfNeed in clickhouse-server
+func quoteRBACIdentifier(identifier string) string {
+	if _, isKeyword := rbacQuotedKeywords[strings.ToLower(identifier)]; rbacBareIdentifierRE.MatchString(identifier) && !isKeyword {
+		return identifier
+	}
+	return "`" + strings.NewReplacer("\\", "\\\\", "`", "\\`", "\b", "\\b", "\f", "\\f", "\n", "\\n", "\r", "\\r", "\t", "\\t", "\x00", "\\0").Replace(identifier) + "`"
 }
 
 // @todo think about restore RBAC from replicated to local *.sql

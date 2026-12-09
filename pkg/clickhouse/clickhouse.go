@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Altinity/clickhouse-backup/v2/pkg/common"
@@ -42,6 +43,9 @@ type ClickHouse struct {
 	// ShutdownCtx stops the infinite reconnect loop when the process is asked to terminate,
 	// otherwise a SIGTERM can't stop a command waiting for an unreachable ClickHouse
 	ShutdownCtx context.Context
+	// firstFreezeMu and firstFreezeDone serialize the first FREEZE query, see freezeQuery
+	firstFreezeMu   sync.Mutex
+	firstFreezeDone atomic.Bool
 }
 
 // zerologSlogHandler adapts slog.Handler interface to write through zerolog.
@@ -1006,7 +1010,7 @@ func (ch *ClickHouse) FreezeTableByParts(ctx context.Context, table *Table, name
 				withNameQuery,
 			)
 		}
-		if err := ch.QueryContext(ctx, query); err != nil {
+		if err := ch.freezeQuery(ctx, query); err != nil {
 			if (strings.Contains(err.Error(), "code: 60") || strings.Contains(err.Error(), "code: 81")) && ch.Config.IgnoreNotExistsErrorDuringFreeze {
 				log.Warn().Msgf("can't freeze partition: %v", err)
 			} else {
@@ -1043,6 +1047,27 @@ func (ch *ClickHouse) SyncReplicatedTable(ctx context.Context, table *Table) {
 	}
 }
 
+// freezeQuery runs one ALTER TABLE ... FREEZE query, the first successful one runs alone. Every FREEZE increments the counter
+// in `<path>/shadow/increment.txt` (CounterInFile in ClickHouse), on a fresh clickhouse-server the file doesn't exist and
+// concurrent first FREEZE queries race on creating it: the loser reads the file created but not written yet and fails with
+// code 32 "File .../shadow/increment.txt is empty", https://github.com/Altinity/clickhouse-backup/issues/1651
+// A failed first FREEZE (e.g. a table dropped concurrently) lets the next one go first.
+func (ch *ClickHouse) freezeQuery(ctx context.Context, query string) error {
+	if !ch.firstFreezeDone.Load() {
+		ch.firstFreezeMu.Lock()
+		if !ch.firstFreezeDone.Load() {
+			defer ch.firstFreezeMu.Unlock()
+			err := ch.QueryContext(ctx, query)
+			if err == nil {
+				ch.firstFreezeDone.Store(true)
+			}
+			return err
+		}
+		ch.firstFreezeMu.Unlock()
+	}
+	return ch.QueryContext(ctx, query)
+}
+
 // FreezeTable - freeze all partitions for table
 // This way available for ClickHouse since v19.1
 func (ch *ClickHouse) FreezeTable(ctx context.Context, table *Table, name string) error {
@@ -1059,7 +1084,7 @@ func (ch *ClickHouse) FreezeTable(ctx context.Context, table *Table, name string
 		withNameQuery = fmt.Sprintf("WITH NAME '%s'", name)
 	}
 	query := fmt.Sprintf("ALTER TABLE `%s`.`%s` FREEZE %s;", table.Database, table.Name, withNameQuery)
-	if err := ch.QueryContext(ctx, query); err != nil {
+	if err := ch.freezeQuery(ctx, query); err != nil {
 		if ch.IsIgnorableNotExistsError(err) {
 			log.Warn().Msgf("can't freeze table: %v", err)
 			return nil
@@ -1288,6 +1313,16 @@ var createViewRefreshRe = regexp.MustCompile(`(?im)^(CREATE[\s\w]+VIEW[^(]+)(\s+
 var createViewToClauseRe = regexp.MustCompile(`(?im)^(CREATE[\s\w]+VIEW[^(]+)(\s+TO\s+.+)`)
 var createViewAsWithRe = regexp.MustCompile(`(?im)^(CREATE[\s\w]+VIEW[^(]+)(\s+AS\s+WITH\s+.+)`)
 var createViewRe = regexp.MustCompile(`(?im)^(CREATE[\s\w]+VIEW[^(]+)(\s+AS\s+SELECT.+)`)
+
+// ClickHouse parses ON CLUSTER before the security clauses of a plain view.
+const viewIdentifier = "(?:[a-z_][a-z0-9_]*|`(?:[^`\\\\]|\\\\.|\x60\x60)*`|\"(?:[^\"\\\\]|\\\\.|\"\")*\")"
+
+var plainViewSecurityRe = regexp.MustCompile(
+	`(?i)^((?:CREATE(?:\s+OR\s+REPLACE)?|ATTACH)\s+VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?` +
+		viewIdentifier + `(?:\s*\.\s*` + viewIdentifier + `)?(?:\s+UUID\s+'[^']+')?)` +
+		`(\s+(?:DEFINER|SQL\s+SECURITY)\b)`,
+)
+
 var attachViewRefreshRe = regexp.MustCompile(`(?im)^(ATTACH[\s\w]+VIEW[^(]+)(\s+REFRESH\s+.+)`)
 var attachViewToClauseRe = regexp.MustCompile(`(?im)^(ATTACH[\s\w]+VIEW[^(]+)(\s+TO\s+.+)`)
 var attachViewAsWithRe = regexp.MustCompile(`(?im)^(ATTACH[\s\w]+VIEW[^(]+)(\s+AS\s+WITH\s+.+)`)
@@ -1392,6 +1427,13 @@ func (ch *ClickHouse) CreateTable(table Table, query string, dropTable, ignoreDe
 			"allow_experimental_kafka_offsets_storage_in_keeper": 1,
 		}))
 	}
+	// full-definition ATTACH MATERIALIZED VIEW validates SELECT like CREATE since ClickHouse#133025 (26.3.72.8+),
+	// source tables may be not restored (--tables filter), setting available since 24.9
+	if version >= 24009000 && strings.HasPrefix(query, "ATTACH MATERIALIZED VIEW") {
+		ctx = clickhouse.Context(ctx, clickhouse.WithSettings(clickhouse.Settings{
+			"allow_materialized_view_with_bad_select": 1,
+		}))
+	}
 	if err := ch.QueryContext(ctx, query); err != nil {
 		return errors.Wrap(err, "CreateTable: execute create query")
 	}
@@ -1446,7 +1488,7 @@ func (ch *ClickHouse) CreateTableAsAttach(query string) error {
 
 func (ch *ClickHouse) enrichQueryWithOnCluster(query string, onCluster string, version int, databaseEngine string) string {
 	if version > 19000000 && !strings.HasPrefix(databaseEngine, "Replicated") && onCluster != "" && !onClusterRe.MatchString(query) {
-		tryMatchReList := []*regexp.Regexp{attachViewRefreshRe, attachViewToClauseRe, viewStorageRe, attachViewAsWithRe, attachViewRe, createViewRefreshRe, createViewToClauseRe, createViewAsWithRe, createViewRe, viewColumnsRe, createObjRe}
+		tryMatchReList := []*regexp.Regexp{plainViewSecurityRe, attachViewRefreshRe, attachViewToClauseRe, viewStorageRe, attachViewAsWithRe, attachViewRe, createViewRefreshRe, createViewToClauseRe, createViewAsWithRe, createViewRe, viewColumnsRe, createObjRe}
 		for _, tryMatchRe := range tryMatchReList {
 			if tryMatchRe.MatchString(query) {
 				query = tryMatchRe.ReplaceAllString(query, "$1 ON CLUSTER '"+onCluster+"' $2")
@@ -1652,7 +1694,14 @@ func (ch *ClickHouse) CreateUserDefinedFunction(query string, cluster string) er
 func (ch *ClickHouse) CalculateMaxFileSize(ctx context.Context, cfg *config.Config) (int64, error) {
 	var rows int64
 	maxSizeQuery := "SELECT max(toInt64(bytes_on_disk * 1.02)) AS max_file_size FROM system.parts WHERE active"
+	var isDiskNamePresent uint64
 	if !cfg.General.UploadByPart {
+		// system.parts.disk_name appeared together with multiple disks in 19.15, older versions have one disk only
+		if err := ch.SelectSingleRow(ctx, &isDiskNamePresent, "SELECT count() FROM system.columns WHERE database='system' AND table='parts' AND name='disk_name' SETTINGS empty_result_for_aggregation_by_empty_set=0"); err != nil {
+			return 0, errors.Wrap(err, "can't check system.parts.disk_name")
+		}
+	}
+	if !cfg.General.UploadByPart && isDiskNamePresent > 0 {
 		maxSizeQuery = "SELECT toInt64(max(data_by_disk) * 1.02) AS max_file_size FROM (SELECT disk_name, max(toInt64(bytes_on_disk)) data_by_disk FROM system.parts WHERE active GROUP BY disk_name)"
 	}
 	maxSizeQuery += " SETTINGS empty_result_for_aggregation_by_empty_set=0"
