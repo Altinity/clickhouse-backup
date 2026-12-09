@@ -24,12 +24,14 @@ type fakeS3MultipartAPI struct {
 	uploaded   bytes.Buffer
 	completed  bool
 	aborted    bool
+	createSSEC string
 	partSSEC   []string
 	completeSC string
 	completeRP string
 }
 
-func (f *fakeS3MultipartAPI) CreateMultipartUpload(_ context.Context, _ *s3.CreateMultipartUploadInput, _ ...func(*s3.Options)) (*s3.CreateMultipartUploadOutput, error) {
+func (f *fakeS3MultipartAPI) CreateMultipartUpload(_ context.Context, params *s3.CreateMultipartUploadInput, _ ...func(*s3.Options)) (*s3.CreateMultipartUploadOutput, error) {
+	f.createSSEC = aws.ToString(params.SSECustomerAlgorithm) + "/" + aws.ToString(params.SSECustomerKey) + "/" + aws.ToString(params.SSECustomerKeyMD5)
 	return &s3.CreateMultipartUploadOutput{UploadId: aws.String("test-upload-id")}, nil
 }
 
@@ -95,15 +97,17 @@ func TestPutFileMultipartCRC32SSECustomerKey(t *testing.T) {
 	const partSize = 8 * 1024
 	data := make([]byte, 3*partSize+10)
 	fake := &fakeS3MultipartAPI{}
-	s := &S3{Config: &config.S3Config{Bucket: "bucket"}}
+	s := &S3{Config: &config.S3Config{Bucket: "bucket", SSECustomerAlgorithm: "AES256", SSECustomerKey: "key", SSECustomerKeyMD5: "md5"}}
+	common := s.commonObjectParams()
 	params := &s3.PutObjectInput{
 		Bucket:               aws.String("bucket"),
 		Key:                  aws.String("backup/shadow/db/table/default/all_1_1_0/data.bin"),
-		SSECustomerAlgorithm: aws.String("AES256"),
-		SSECustomerKey:       aws.String("key"),
-		SSECustomerKeyMD5:    aws.String("md5"),
+		SSECustomerAlgorithm: common.SSECustomerAlgorithm,
+		SSECustomerKey:       common.SSECustomerKey,
+		SSECustomerKeyMD5:    common.SSECustomerKeyMD5,
 	}
 	require.NoError(t, s.putFileMultipartCRC32(context.Background(), fake, params, bytes.NewReader(data), int64(len(data)), partSize))
+	assert.Equal(t, "AES256/key/md5", fake.createSSEC)
 	require.Len(t, fake.partSSEC, 4)
 	for i, got := range fake.partSSEC {
 		assert.Equal(t, "AES256/key/md5", got, "part %d", i+1)

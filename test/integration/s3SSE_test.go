@@ -73,3 +73,37 @@ func TestS3SSEC(t *testing.T) {
 	fullCleanup(t, r, env, []string{backupName}, []string{"remote", "local"}, []string{dbName}, false, true, true, "config-s3.yml")
 	env.DockerExecNoError(r, "minio", "rm", "-rf", "/minio/data/clickhouse/disk_s3_ssec")
 }
+
+// TestS3SSECBackupStorageMultipart - SSE-C on the backup bucket itself, with objects larger than one part:
+// check_sum_algorithm: CRC32 sends uploads through putFileMultipartCRC32, allow_multipart_download sends
+// downloads through transfermanager.DownloadObject, both must repeat the customer key on every part request
+func TestS3SSECBackupStorageMultipart(t *testing.T) {
+	env, r := NewTestEnvironment(t)
+	defer env.Cleanup(t, r)
+	env.connectWithWait(t, r, 0*time.Second, 1*time.Second, 1*time.Minute)
+
+	backupName := fmt.Sprintf("test_s3_ssec_multipart_%d", rand.Int())
+	dbName := "test_s3_ssec_multipart"
+	sseEnv := "export S3_SSE_CUSTOMER_ALGORITHM=AES256 S3_SSE_CUSTOMER_KEY=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA= S3_SSE_CUSTOMER_KEY_MD5=WYUzG87JcbJiEiqhylrUEQ== S3_CHECKSUM_ALGORITHM=CRC32 S3_ALLOW_MULTIPART_DOWNLOAD=true; "
+	runWithSSEC := func(cmd string) {
+		out, err := env.DockerExecOut("clickhouse-backup", "bash", "-ce", sseEnv+"clickhouse-backup -c /etc/clickhouse-backup/config-s3.yml "+cmd)
+		log.Debug().Msg(out)
+		r.NoError(err, out)
+	}
+
+	env.queryWithNoError(t, r, "DROP DATABASE IF EXISTS "+dbName+" SYNC")
+	env.queryWithNoError(t, r, "CREATE DATABASE "+dbName)
+	env.queryWithNoError(t, r, "CREATE TABLE "+dbName+".data (id UInt64, payload String) ENGINE=MergeTree() ORDER BY id")
+	// ~20MiB of incompressible data, the uploaded archive is several 5MiB parts
+	env.queryWithNoError(t, r, "INSERT INTO "+dbName+".data SELECT number, randomString(1024) FROM numbers(20000)")
+
+	runWithSSEC("create_remote --tables=" + dbName + ".* " + backupName)
+	runWithSSEC("delete local " + backupName)
+	env.queryWithNoError(t, r, "DROP DATABASE "+dbName+" SYNC")
+	runWithSSEC("restore_remote " + backupName)
+	env.checkCount(r, 1, 20000, "SELECT count() FROM "+dbName+".data")
+
+	runWithSSEC("delete local " + backupName)
+	runWithSSEC("delete remote " + backupName)
+	env.queryWithNoError(t, r, "DROP DATABASE "+dbName+" SYNC")
+}

@@ -390,10 +390,15 @@ func (s *S3) GetFileReaderWithLocalPath(ctx context.Context, key, localPath stri
 		partSize := s.calculatePartSize(remoteSize, 5*1024*1024)
 		log.Debug().Msgf("S3->GetFileReaderWithLocalPath: multipart download %s type=%s partSize=%d", key, multipartDownloadObjectType(s.Config.MultipartDownloadType), partSize)
 
+		sse := s.sseCustomerParams()
 		_, err = s.transferManager.DownloadObject(ctx, &transfermanager.DownloadObjectInput{
-			Bucket:   aws.String(s.Config.Bucket),
-			Key:      aws.String(path.Join(s.Config.Path, key)),
-			WriterAt: writer,
+			Bucket:               aws.String(s.Config.Bucket),
+			Key:                  aws.String(path.Join(s.Config.Path, key)),
+			WriterAt:             writer,
+			RequestPayer:         tmtypes.RequestPayer(s.Config.RequestPayer),
+			SSECustomerAlgorithm: sse.SSECustomerAlgorithm,
+			SSECustomerKey:       sse.SSECustomerKey,
+			SSECustomerKeyMD5:    sse.SSECustomerKeyMD5,
 		}, func(o *transfermanager.Options) {
 			o.Concurrency = s.Concurrency
 			o.PartSizeBytes = partSize
@@ -1104,6 +1109,7 @@ func (s *S3) CopyObject(ctx context.Context, srcSize int64, srcBucket, srcKey, d
 
 	var mu sync.Mutex
 	var parts []s3types.CompletedPart
+	sse := s.sseCustomerParams()
 
 	// Copy each part of the object
 	for partNumber := int64(1); partNumber <= numParts; partNumber++ {
@@ -1124,6 +1130,10 @@ func (s *S3) CopyObject(ctx context.Context, srcSize int64, srcBucket, srcKey, d
 				CopySourceRange: aws.String(fmt.Sprintf("bytes=%d-%d", start, end-1)),
 				UploadId:        uploadID,
 				PartNumber:      aws.Int32(currentPartNumber),
+				// SSE-C: every part must repeat the customer key the upload was initiated with
+				SSECustomerAlgorithm: sse.SSECustomerAlgorithm,
+				SSECustomerKey:       sse.SSECustomerKey,
+				SSECustomerKeyMD5:    sse.SSECustomerKeyMD5,
 			}
 			if s.Config.RequestPayer != "" {
 				uploadPartParams.RequestPayer = s3types.RequestPayer(s.Config.RequestPayer)
@@ -1170,6 +1180,10 @@ func (s *S3) CopyObject(ctx context.Context, srcSize int64, srcBucket, srcKey, d
 		Key:             aws.String(dstKey),
 		UploadId:        uploadID,
 		MultipartUpload: &s3types.CompletedMultipartUpload{Parts: parts},
+		// required for SSE-C multipart uploads
+		SSECustomerAlgorithm: sse.SSECustomerAlgorithm,
+		SSECustomerKey:       sse.SSECustomerKey,
+		SSECustomerKeyMD5:    sse.SSECustomerKeyMD5,
 	}
 	if s.Config.RequestPayer != "" {
 		completeMultipartUploadParams.RequestPayer = s3types.RequestPayer(s.Config.RequestPayer)
