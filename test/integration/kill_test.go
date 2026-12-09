@@ -5,7 +5,6 @@ package main
 import (
 	"fmt"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -399,15 +398,7 @@ func readUploadFinishMetric(r *require.Assertions, env *TestEnvironment) int64 {
 // clickhouse_backup_last_<command>_finish (a unix-timestamp gauge updated by
 // metrics.ExecuteWithMetrics when the command goroutine returns).
 func readActionFinishMetric(r *require.Assertions, env *TestEnvironment, command string) int64 {
-	metric := "clickhouse_backup_last_" + command + "_finish"
-	out, err := env.DockerExecOut("clickhouse-backup", "bash", "-ce",
-		"curl -sSL http://127.0.0.1:7171/metrics | grep -E '^"+metric+" '")
-	r.NoError(err, "/metrics scrape failed: %s", out)
-	matches := regexp.MustCompile(metric + `\s+([0-9.eE+\-]+)`).FindStringSubmatch(out)
-	r.Len(matches, 2, "could not parse %s metric: %q", metric, out)
-	v, err := strconv.ParseFloat(strings.TrimSpace(matches[1]), 64)
-	r.NoError(err, "parse %q", matches[1])
-	return int64(v)
+	return int64(readAPIMetric(r, env, "clickhouse_backup_last_"+command+"_finish"))
 }
 
 // execCurlWithFailBody builds a shell command that runs curl, prints the
