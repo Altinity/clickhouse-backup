@@ -48,8 +48,8 @@ func TestClassify(t *testing.T) {
 
 func TestCopyObjectRetryClassify(t *testing.T) {
 	c := copyObjectRetryClassifier{b: NewBackuper(&config.Config{})}
-	_, ftpCopyErr := (&storage.FTP{}).CopyObject(context.Background(), 0, "bucket", "srcKey", "dstKey")
-	_, sftpCopyErr := (&storage.SFTP{}).CopyObject(context.Background(), 0, "bucket", "srcKey", "dstKey")
+	_, ftpCopyErr := (&storage.FTP{}).CopyObject(context.Background(), 0, "bucket", "srcKey", "dstKey", storage.SSECustomer{})
+	_, sftpCopyErr := (&storage.SFTP{}).CopyObject(context.Background(), 0, "bucket", "srcKey", "dstKey", storage.SSECustomer{})
 	testcases := []struct {
 		err    error
 		expect retrier.Action

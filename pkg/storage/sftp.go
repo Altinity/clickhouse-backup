@@ -289,7 +289,7 @@ func (sftp *SFTP) PutFileAbsolute(_ context.Context, key string, r io.ReadCloser
 // uses the `copy-data` SFTP protocol extension (OpenSSH 9.0+) for server-side copy,
 // falls back to `hardlink@openssh.com` (OpenSSH 5.7+, backup files are immutable so a hardlink is equivalent to a copy),
 // streams through the client as the last resort
-func (sftp *SFTP) CopyObject(ctx context.Context, srcSize int64, srcBucket, srcKey, dstKey string) (int64, error) {
+func (sftp *SFTP) CopyObject(ctx context.Context, srcSize int64, srcBucket, srcKey, dstKey string, _ SSECustomer) (int64, error) {
 	// non-empty srcBucket means the source lives in a bucket-based storage (object disk),
 	// copy inside the SFTP server is impossible, fail fast so callers fall back to streaming
 	if srcBucket != "" {
