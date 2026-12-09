@@ -410,7 +410,7 @@ func azblobCopySource(schema, host, srcBucket, srcKey string) string {
 }
 
 // CopyObject server-side copy from srcBucket/srcKey to a.Config.Container/dstKey, both keys are absolute inside the container
-func (a *AzureBlob) CopyObject(ctx context.Context, _ int64, srcBucket, srcKey, dstKey string) (int64, error) {
+func (a *AzureBlob) CopyObject(ctx context.Context, _ int64, srcBucket, srcKey, dstKey string, _ SSECustomer) (int64, error) {
 	a.logf("AZBLOB->CopyObject %s/%s -> %s/%s", srcBucket, srcKey, a.Config.Container, dstKey)
 	//ugly hack ;(
 	endpoint := a.Config.EndpointSuffix

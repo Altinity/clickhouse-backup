@@ -990,6 +990,7 @@ func DefaultConfig() *Config {
 			RetriesOnFailure:                    3,
 			RetriesPause:                        "5s",
 			RetriesDuration:                     5 * time.Second,
+			RetriesJitter:                       30,
 			CallbackTimeout:                     "5s",
 			CallbackTimeoutDuration:             5 * time.Second,
 			StatusHistorySize:                   1000,
