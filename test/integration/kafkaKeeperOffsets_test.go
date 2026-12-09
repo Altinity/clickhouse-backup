@@ -204,7 +204,7 @@ func createKafkaTableAndMV(t *testing.T, r *require.Assertions, env *TestEnviron
 
 // waitKafkaTargetCount waits until db.target contains exactly expected unique rows and stays stable
 func waitKafkaTargetCount(t *testing.T, r *require.Assertions, env *TestEnvironment, db string, expected int) {
-	query := fmt.Sprintf("SELECT count() AS cnt, uniqExact(id) AS uniq FROM %s.target", db)
+	query := fmt.Sprintf("SELECT count() AS cnt, uniqExact(id) AS uniq FROM %s.target SETTINGS empty_result_for_aggregation_by_empty_set=0", db)
 	type countRow struct {
 		Cnt  uint64 `ch:"cnt"`
 		Uniq uint64 `ch:"uniq"`
