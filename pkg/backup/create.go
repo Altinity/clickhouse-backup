@@ -1576,6 +1576,7 @@ func (b *Backuper) uploadObjectDiskParts(ctx context.Context, backupName string,
 		return 0, nil, errors.Errorf("uploadObjectDiskParts: %s not present in object_disk.DisksConnections", disk.Name)
 	}
 	srcBucket := srcDiskConnection.GetRemoteBucket()
+	srcSSEC := storage.SSECustomerOf(srcDiskConnection.GetRemoteStorage())
 	var objectDiskPath string
 	if objectDiskPath, err = b.getObjectDiskPath(); err != nil {
 		return 0, nil, errors.Wrap(err, "b.getObjectDiskPath")
@@ -1665,7 +1666,7 @@ func (b *Backuper) uploadObjectDiskParts(ctx context.Context, backupName string,
 					retry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), b)
 					copyObjectErr = retry.RunCtx(uploadCtx, func(ctx context.Context) error {
 						// WithoutCancel: server-side copy continues after client cancel, let it finish so abort cleanup sees dstKey
-						if objSize, err = b.dst.CopyObject(context.WithoutCancel(ctx), storageObject.ObjectSize, srcBucket, srcKey, dstKey); err != nil {
+						if objSize, err = b.dst.CopyObject(context.WithoutCancel(ctx), storageObject.ObjectSize, srcBucket, srcKey, dstKey, srcSSEC); err != nil {
 							return err
 						}
 						return nil
@@ -1683,7 +1684,7 @@ func (b *Backuper) uploadObjectDiskParts(ctx context.Context, backupName string,
 						copyObjectErr = copyRetry.RunCtx(uploadCtx, func(ctx context.Context) error {
 							var copyErr error
 							// WithoutCancel: server-side copy continues after client cancel, let it finish so abort cleanup sees dstKey
-							objSize, copyErr = b.dst.CopyObject(context.WithoutCancel(ctx), storageObject.ObjectSize, srcBucket, srcKey, dstKey)
+							objSize, copyErr = b.dst.CopyObject(context.WithoutCancel(ctx), storageObject.ObjectSize, srcBucket, srcKey, dstKey, srcSSEC)
 							return copyErr
 						})
 						if copyObjectErr != nil {
@@ -1979,6 +1980,7 @@ func (b *Backuper) uploadPlainDiskParts(ctx context.Context, backupName string, 
 		return nil, 0, errors.Wrap(err, "b.getObjectDiskPath")
 	}
 	srcBucket := srcDiskConnection.GetRemoteBucket()
+	srcSSEC := storage.SSECustomerOf(srcDiskConnection.GetRemoteStorage())
 	dbAndTableDir := path.Join(common.TablePathEncode(table.Database), common.TablePathEncode(table.Name))
 	uploadPlainDiskPartsWorkingGroup, uploadCtx := errgroup.WithContext(ctx)
 	uploadPlainDiskPartsWorkingGroup.SetLimit(int(b.cfg.General.ObjectDiskServerSideCopyConcurrency))
@@ -2013,7 +2015,7 @@ func (b *Backuper) uploadPlainDiskParts(ctx context.Context, backupName string, 
 				copyRetry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), copyObjectRetryClassifier{b: b})
 				copyObjectErr = copyRetry.RunCtx(uploadCtx, func(ctx context.Context) error {
 					// WithoutCancel: server-side copy continues after client cancel, let it finish so abort cleanup sees dstKey
-					_, copyErr := b.dst.CopyObject(context.WithoutCancel(ctx), capturedSize, srcBucket, srcKey, dstKey)
+					_, copyErr := b.dst.CopyObject(context.WithoutCancel(ctx), capturedSize, srcBucket, srcKey, dstKey, srcSSEC)
 					return copyErr
 				})
 				if copyObjectErr != nil && !b.cfg.General.AllowObjectDiskStreaming {

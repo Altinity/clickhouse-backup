@@ -3184,7 +3184,7 @@ func (b *Backuper) restorePlainDiskParts(ctx context.Context, backupName string,
 					retry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), copyObjectRetryClassifier{b: b})
 					copyObjectErr = retry.RunCtx(ctx, func(ctx context.Context) error {
 						var retryErr error
-						copiedSize, retryErr = object_disk.CopyObject(ctx, diskName, fileSize, srcBucket, srcKey, dstObjectPath)
+						copiedSize, retryErr = object_disk.CopyObject(ctx, diskName, fileSize, srcBucket, srcKey, dstObjectPath, storage.SSECustomerOf(b.dst))
 						return retryErr
 					})
 				}
@@ -3443,7 +3443,7 @@ func (b *Backuper) downloadObjectDiskParts(ctx context.Context, backupName strin
 								retry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), b)
 								copyObjectErr = retry.RunCtx(downloadCtx, func(ctx context.Context) error {
 									var retryErr error
-									copiedSize, retryErr = object_disk.CopyObject(downloadCtx, dstDiskName, storageObject.ObjectSize, srcBucket, srcKey, dstObjectPath)
+									copiedSize, retryErr = object_disk.CopyObject(downloadCtx, dstDiskName, storageObject.ObjectSize, srcBucket, srcKey, dstObjectPath, storage.SSECustomerOf(b.dst))
 									return retryErr
 								})
 								if copyObjectErr != nil {
@@ -3452,7 +3452,7 @@ func (b *Backuper) downloadObjectDiskParts(ctx context.Context, backupName strin
 							} else {
 								copyObjectErr = nil
 								if srcBucket != "" && !isCopyFailed.Load() {
-									copiedSize, copyObjectErr = object_disk.CopyObject(downloadCtx, dstDiskName, storageObject.ObjectSize, srcBucket, srcKey, dstObjectPath)
+									copiedSize, copyObjectErr = object_disk.CopyObject(downloadCtx, dstDiskName, storageObject.ObjectSize, srcBucket, srcKey, dstObjectPath, storage.SSECustomerOf(b.dst))
 									if copyObjectErr != nil {
 										isCopyFailed.Store(true)
 										log.Warn().Msgf("object_disk.CopyObject `%s`.`%s` error: %v, will try streaming via local memory (possible high network traffic)", backupTable.Database, backupTable.Table, copyObjectErr)

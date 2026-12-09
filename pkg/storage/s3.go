@@ -337,6 +337,17 @@ func (s *S3) sseCustomerParams() s3SSECustomerParams {
 	return p
 }
 
+// SSECustomerOf - SSE-C key of objects written through rs, empty for non-S3 storages and S3 without sse_customer_key
+func SSECustomerOf(rs RemoteStorage) SSECustomer {
+	if bd, ok := rs.(*BackupDestination); ok {
+		rs = bd.RemoteStorage
+	}
+	if s, ok := rs.(*S3); ok && s.Config.SSECustomerKey != "" {
+		return SSECustomer{Algorithm: s.Config.SSECustomerAlgorithm, Key: s.Config.SSECustomerKey, KeyMD5: s.Config.SSECustomerKeyMD5}
+	}
+	return SSECustomer{}
+}
+
 func (s *S3) requestPayer() s3types.RequestPayer {
 	if s.Config.RequestPayer != "" {
 		return s3types.RequestPayer(s.Config.RequestPayer)
@@ -1066,7 +1077,7 @@ func s3CopySource(srcBucket, srcKey string) string {
 }
 
 // CopyObject server-side copy from srcBucket/srcKey to s.Config.Bucket/dstKey, both keys are absolute inside the bucket
-func (s *S3) CopyObject(ctx context.Context, srcSize int64, srcBucket, srcKey, dstKey string) (int64, error) {
+func (s *S3) CopyObject(ctx context.Context, srcSize int64, srcBucket, srcKey, dstKey string, srcSSEC SSECustomer) (int64, error) {
 	log.Debug().Msgf("S3->CopyObject %s/%s -> %s/%s", srcBucket, srcKey, s.Config.Bucket, dstKey)
 	// just copy object without multipart
 	if srcSize < 5*1024*1024*1024 || strings.Contains(s.Config.Endpoint, "storage.googleapis.com") {
@@ -1077,6 +1088,11 @@ func (s *S3) CopyObject(ctx context.Context, srcSize int64, srcBucket, srcKey, d
 			StorageClass: s3types.StorageClass(strings.ToUpper(s.Config.StorageClass)),
 		}
 		s.enrichCopyObjectParams(params)
+		if srcSSEC.Key != "" {
+			params.CopySourceSSECustomerAlgorithm = aws.String(srcSSEC.Algorithm)
+			params.CopySourceSSECustomerKey = aws.String(srcSSEC.Key)
+			params.CopySourceSSECustomerKeyMD5 = aws.String(srcSSEC.KeyMD5)
+		}
 		_, err := s.client.CopyObject(ctx, params)
 		if err != nil {
 			return 0, errors.Wrapf(err, "S3->CopyObject %s/%s -> %s/%s return error", srcBucket, srcKey, s.Config.Bucket, dstKey)
@@ -1134,6 +1150,11 @@ func (s *S3) CopyObject(ctx context.Context, srcSize int64, srcBucket, srcKey, d
 				SSECustomerAlgorithm: sse.SSECustomerAlgorithm,
 				SSECustomerKey:       sse.SSECustomerKey,
 				SSECustomerKeyMD5:    sse.SSECustomerKeyMD5,
+			}
+			if srcSSEC.Key != "" {
+				uploadPartParams.CopySourceSSECustomerAlgorithm = aws.String(srcSSEC.Algorithm)
+				uploadPartParams.CopySourceSSECustomerKey = aws.String(srcSSEC.Key)
+				uploadPartParams.CopySourceSSECustomerKeyMD5 = aws.String(srcSSEC.KeyMD5)
 			}
 			if s.Config.RequestPayer != "" {
 				uploadPartParams.RequestPayer = s3types.RequestPayer(s.Config.RequestPayer)
