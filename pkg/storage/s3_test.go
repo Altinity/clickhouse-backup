@@ -26,6 +26,7 @@ type fakeS3MultipartAPI struct {
 	aborted    bool
 	partSSEC   []string
 	completeSC string
+	completeRP string
 }
 
 func (f *fakeS3MultipartAPI) CreateMultipartUpload(_ context.Context, _ *s3.CreateMultipartUploadInput, _ ...func(*s3.Options)) (*s3.CreateMultipartUploadOutput, error) {
@@ -46,6 +47,7 @@ func (f *fakeS3MultipartAPI) UploadPart(_ context.Context, params *s3.UploadPart
 func (f *fakeS3MultipartAPI) CompleteMultipartUpload(_ context.Context, params *s3.CompleteMultipartUploadInput, _ ...func(*s3.Options)) (*s3.CompleteMultipartUploadOutput, error) {
 	f.completed = true
 	f.completeSC = aws.ToString(params.SSECustomerAlgorithm) + "/" + aws.ToString(params.SSECustomerKey) + "/" + aws.ToString(params.SSECustomerKeyMD5)
+	f.completeRP = string(params.RequestPayer)
 	return &s3.CompleteMultipartUploadOutput{}, nil
 }
 
@@ -107,6 +109,21 @@ func TestPutFileMultipartCRC32SSECustomerKey(t *testing.T) {
 		assert.Equal(t, "AES256/key/md5", got, "part %d", i+1)
 	}
 	assert.Equal(t, "AES256/key/md5", fake.completeSC)
+}
+
+// TestPutFileMultipartCRC32RequestPayer - requester pays buckets reject every request without x-amz-request-payer,
+// CompleteMultipartUpload included
+func TestPutFileMultipartCRC32RequestPayer(t *testing.T) {
+	const partSize = 8 * 1024
+	data := make([]byte, 2*partSize+10)
+	fake := &fakeS3MultipartAPI{}
+	s := &S3{Config: &config.S3Config{Bucket: "bucket", RequestPayer: "requester"}}
+	params := &s3.PutObjectInput{
+		Bucket: aws.String("bucket"),
+		Key:    aws.String("backup/shadow/db/table/default/all_1_1_0/data.bin"),
+	}
+	require.NoError(t, s.putFileMultipartCRC32(context.Background(), fake, params, bytes.NewReader(data), int64(len(data)), partSize))
+	assert.Equal(t, "requester", fake.completeRP)
 }
 
 // TestS3CopySource - `x-amz-copy-source` must be URL-encoded, keys with literal `%`/`#`/non-ASCII

@@ -603,7 +603,7 @@ func (s *S3) putFileMultipartCRC32(ctx context.Context, s3MultipartAPIClient s3M
 		}
 	}
 
-	if _, completeErr := s3MultipartAPIClient.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+	completeParams := &s3.CompleteMultipartUploadInput{
 		Bucket:          putParams.Bucket,
 		Key:             putParams.Key,
 		UploadId:        uploadID,
@@ -612,7 +612,11 @@ func (s *S3) putFileMultipartCRC32(ctx context.Context, s3MultipartAPIClient s3M
 		SSECustomerAlgorithm: putParams.SSECustomerAlgorithm,
 		SSECustomerKey:       putParams.SSECustomerKey,
 		SSECustomerKeyMD5:    putParams.SSECustomerKeyMD5,
-	}); completeErr != nil {
+	}
+	if s.Config.RequestPayer != "" {
+		completeParams.RequestPayer = s3types.RequestPayer(s.Config.RequestPayer)
+	}
+	if _, completeErr := s3MultipartAPIClient.CompleteMultipartUpload(ctx, completeParams); completeErr != nil {
 		return abort(errors.Wrap(completeErr, "S3 putFileMultipartCRC32 CompleteMultipartUpload"))
 	}
 	return nil
