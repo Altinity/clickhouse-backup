@@ -42,7 +42,7 @@ func TestDetectRBACObject(t *testing.T) {
 		{
 			inputSQL:     "ATTACH ROW POLICY `test_rbac` ON default.test_rbac AS restrictive FOR SELECT USING 1 = 1 TO ID('e1469fb8-e014-c22b-4e5c-406134320f91');\n",
 			expectedKind: "ROW POLICY",
-			expectedName: "`test_rbac` ON default.test_rbac",
+			expectedName: "test_rbac ON default.test_rbac",
 			expectedErr:  nil,
 		},
 		{
@@ -66,7 +66,7 @@ func TestDetectRBACObject(t *testing.T) {
 		{
 			inputSQL:     "ATTACH MASKING POLICY `test_rbac` ON default.test_rbac UPDATE name = 'xxx' TO ID('e1469fb8-e014-c22b-4e5c-406134320f91');\n",
 			expectedKind: "MASKING POLICY",
-			expectedName: "`test_rbac` ON default.test_rbac",
+			expectedName: "test_rbac ON default.test_rbac",
 			expectedErr:  nil,
 		},
 		{
@@ -74,6 +74,48 @@ func TestDetectRBACObject(t *testing.T) {
 			expectedKind: "MASKING POLICY",
 			expectedName: "mask_email ON default.users",
 			expectedErr:  nil,
+		},
+		// clickhouse-server writes names with backQuoteIfNeed, look src/IO/WriteHelpers.cpp writeProbablyQuotedStringImpl
+		{
+			inputSQL:     "ATTACH USER `john smith` IDENTIFIED WITH no_password;\n",
+			expectedKind: "USER",
+			expectedName: "john smith",
+		},
+		{
+			inputSQL:     "ATTACH ROLE `back\\`quote\\\\slash`;\n",
+			expectedKind: "ROLE",
+			expectedName: "back`quote\\slash",
+		},
+		{
+			inputSQL:     "ATTACH USER `user@host.name` IDENTIFIED WITH no_password;\n",
+			expectedKind: "USER",
+			expectedName: "user@host.name",
+		},
+		{
+			inputSQL:     "ATTACH USER `test.rbac-name;` IDENTIFIED WITH no_password;\n",
+			expectedKind: "USER",
+			expectedName: "test.rbac-name;",
+		},
+		// clickhouse-server 22.3
+		{
+			inputSQL:     "ATTACH SETTINGS PROFILE test_rbac SETTINGS max_execution_time = 60;\n",
+			expectedKind: "SETTINGS PROFILE",
+			expectedName: "test_rbac",
+		},
+		{
+			inputSQL:     "ATTACH ROW POLICY `my policy` ON `my db`.`my.table` AS restrictive FOR SELECT USING v >= 0;\n",
+			expectedKind: "ROW POLICY",
+			expectedName: "`my policy` ON `my db`.`my.table`",
+		},
+		{
+			inputSQL:     "ATTACH ROW POLICY test_rbac ON test_rbac.* AS restrictive FOR SELECT USING 1 TO ALL;\n",
+			expectedKind: "ROW POLICY",
+			expectedName: "test_rbac ON test_rbac.*",
+		},
+		{
+			inputSQL:     "ATTACH ROW POLICY `not` ON default.`table` AS restrictive FOR SELECT USING 1 TO ALL;\n",
+			expectedKind: "ROW POLICY",
+			expectedName: "`not` ON default.`table`",
 		},
 		{
 			inputSQL:     "INVALID SQL",
@@ -99,6 +141,24 @@ func TestDetectRBACObject(t *testing.T) {
 		if err != nil {
 			assert.Equal(t, tc.expectedErr.Error(), err.Error())
 		}
+	}
+}
+
+func TestQuoteRBACIdentifier(t *testing.T) {
+	for identifier, expected := range map[string]string{
+		"test_rbac":         "test_rbac",
+		"test-rbac":         "`test-rbac`",
+		"john smith":        "`john smith`",
+		"back`quote\\slash": "`back\\`quote\\\\slash`",
+		"new\nline":         "`new\\nline`",
+		"NOT":               "`NOT`",
+		"1user":             "`1user`",
+	} {
+		quoted := quoteRBACIdentifier(identifier)
+		assert.Equal(t, expected, quoted)
+		unquoted, rest := cutRBACIdentifier(quoted + " IDENTIFIED")
+		assert.Equal(t, identifier, unquoted)
+		assert.Equal(t, " IDENTIFIED", rest)
 	}
 }
 
