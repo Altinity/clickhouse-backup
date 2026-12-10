@@ -237,6 +237,7 @@ func TestRestoreRemoteCloudStaticAutoDetect(t *testing.T) {
   remote_storage: s3
   backups_to_keep_remote: 1
 ` + cloudTestClickHouseYAML + `
+  complete_resumable_after_restart: false
 s3:
   access_key: ${QA_AWS_CLOUD_ACCESS_KEY}
   secret_key: ${QA_AWS_CLOUD_SECRET_KEY}
