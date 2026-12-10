@@ -19,6 +19,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Tests for (*Backuper).downloadDiffRemoteFile (download.go).
+//
+// downloadDiffParts calls it concurrently for every part of a required
+// (incremental base) backup. Parts of one table often live in the same remote
+// file (disk_X.tar), so diffRemoteFilesCache makes the first caller (owner)
+// download the file and every other caller (waiter) wait for that download.
+// Checked here: a failed download is reported to waiters (on master they
+// blocked forever), waiters do not hold the cache lock, can be cancelled,
+// count zero bytes, and the file is fetched from remote storage once.
+//
+// Everything below up to the Test* functions is setup: a fake remote storage
+// that blocks reading "base/shared*" until released, and small wait helpers.
+
 type diffDownloadFile struct {
 	size int64
 }
@@ -27,6 +40,8 @@ func (f diffDownloadFile) Size() int64           { return f.size }
 func (diffDownloadFile) Name() string            { return "part.bin" }
 func (diffDownloadFile) LastModified() time.Time { return time.Time{} }
 
+// diffDownloadRemote serves one file. Reads of "base/shared*" block until
+// release is closed, count calls and optionally fail.
 type diffDownloadRemote struct {
 	storage.RemoteStorage
 	body      []byte
@@ -67,7 +82,34 @@ func (r *diffDownloadRemote) GetFileReaderWithLocalPath(ctx context.Context, key
 	return r.GetFileReader(ctx, key)
 }
 
-func newDiffDownloadTest(t *testing.T, archive, fail bool) (*Backuper, *diffDownloadRemote, string) {
+// diffDownloadLayouts covers both remote file kinds handled by downloadDiffRemoteFile:
+// a directory (DownloadPath) and a compressed archive (DownloadCompressedStream).
+var diffDownloadLayouts = []struct {
+	name    string
+	archive bool
+}{
+	{name: "directory", archive: false},
+	{name: "archive", archive: true},
+}
+
+type diffDownloadResult struct {
+	bytes int64
+	err   error
+}
+
+// diffDownloadFixture holds one shared download cache, as downloadDiffParts does.
+type diffDownloadFixture struct {
+	b           *Backuper
+	remote      *diffDownloadRemote
+	key         string
+	local       string
+	cache       map[string]*diffRemoteFileDownload
+	cacheLock   sync.Mutex
+	releaseOnce sync.Once
+	running     sync.WaitGroup
+}
+
+func newDiffDownloadFixture(t *testing.T, archive, fail bool) *diffDownloadFixture {
 	t.Helper()
 	body := []byte("complete part")
 	key := "base/shared"
@@ -91,24 +133,71 @@ func newDiffDownloadTest(t *testing.T, archive, fail bool) (*Backuper, *diffDown
 	b.dst, err = storage.NewBackupDestination(context.Background(), cfg, &clickhouse.ClickHouse{}, "")
 	require.NoError(t, err)
 	b.dst.RemoteStorage = remote
-	return b, remote, key
+	f := &diffDownloadFixture{
+		b:      b,
+		remote: remote,
+		key:    key,
+		local:  t.TempDir(),
+		cache:  make(map[string]*diffRemoteFileDownload),
+	}
+	// Registered after t.TempDir, so it runs before the directory is removed:
+	// unblock the remote and wait for every background download to return.
+	t.Cleanup(func() {
+		f.releaseRemote()
+		finished := make(chan struct{})
+		go func() {
+			f.running.Wait()
+			close(finished)
+		}()
+		select {
+		case <-finished:
+		case <-time.After(3 * time.Second):
+			t.Error("background downloads did not finish during cleanup")
+		}
+	})
+	return f
 }
 
-type diffDownloadResult struct {
-	bytes int64
-	err   error
+// releaseRemote lets blocked reads of the shared file proceed.
+func (f *diffDownloadFixture) releaseRemote() {
+	f.releaseOnce.Do(func() { close(f.remote.release) })
 }
 
-// Signal when a cached caller starts waiting, without relying on sleeps.
+// inBackground runs call in a goroutine, so a hang shows up as a timeout in
+// awaitDiffDownload instead of blocking the test.
+func (f *diffDownloadFixture) inBackground(call func() (int64, error)) <-chan diffDownloadResult {
+	result := make(chan diffDownloadResult, 1)
+	f.running.Go(func() {
+		n, err := call()
+		result <- diffDownloadResult{n, err}
+	})
+	return result
+}
+
+// diffDownloadWaitingContext signals when a cached caller starts waiting
+// (its first ctx.Done() call), without relying on sleeps.
 type diffDownloadWaitingContext struct {
 	context.Context
 	waiting chan struct{}
 	once    sync.Once
 }
 
+func newDiffDownloadWaitingContext(parent context.Context) *diffDownloadWaitingContext {
+	return &diffDownloadWaitingContext{Context: parent, waiting: make(chan struct{})}
+}
+
 func (ctx *diffDownloadWaitingContext) Done() <-chan struct{} {
 	ctx.once.Do(func() { close(ctx.waiting) })
 	return ctx.Context.Done()
+}
+
+func waitDiffDownloadSignal(t *testing.T, signal <-chan struct{}, failMsg string) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(3 * time.Second):
+		t.Fatal(failMsg)
+	}
 }
 
 func awaitDiffDownload(t *testing.T, result <-chan diffDownloadResult) diffDownloadResult {
@@ -122,161 +211,135 @@ func awaitDiffDownload(t *testing.T, result <-chan diffDownloadResult) diffDownl
 	}
 }
 
+// A failed download stays cached: a later caller for the same file gets the
+// same error instead of hanging or reporting success, and nothing is re-downloaded.
 func TestDownloadDiffRemoteFileFailureIsShared(t *testing.T) {
-	for _, archive := range []bool{false, true} {
-		t.Run(map[bool]string{false: "directory", true: "archive"}[archive], func(t *testing.T) {
-			b, remote, key := newDiffDownloadTest(t, archive, true)
-			close(remote.release)
-			cache := make(map[string]*diffRemoteFileDownload)
-			var cacheMu sync.Mutex
-			local := t.TempDir()
-			_, firstErr := b.downloadDiffRemoteFile(context.Background(), &cacheMu, cache, key, local)
+	for _, layout := range diffDownloadLayouts {
+		t.Run(layout.name, func(t *testing.T) {
+			f := newDiffDownloadFixture(t, layout.archive, true)
+			f.releaseRemote()
+
+			_, firstErr := f.b.downloadDiffRemoteFile(context.Background(), &f.cacheLock, f.cache, f.key, f.local)
 			require.ErrorContains(t, firstErr, "unexpected EOF")
-			result := make(chan diffDownloadResult, 1)
-			go func() {
-				n, err := b.downloadDiffRemoteFile(context.Background(), &cacheMu, cache, key, local)
-				result <- diffDownloadResult{n, err}
-			}()
-			cached := awaitDiffDownload(t, result)
+
+			cached := awaitDiffDownload(t, f.inBackground(func() (int64, error) {
+				return f.b.downloadDiffRemoteFile(context.Background(), &f.cacheLock, f.cache, f.key, f.local)
+			}))
 			require.EqualError(t, cached.err, firstErr.Error())
 			require.Zero(t, cached.bytes)
-			require.EqualValues(t, 1, remote.calls.Load())
+			require.EqualValues(t, 1, f.remote.calls.Load())
 		})
 	}
 }
 
+// A caller waiting for an in-flight download must not hold the cache lock,
+// must stop on its own ctx cancellation, and must not cancel the owner.
 func TestDownloadDiffRemoteFileWaiterCanCancel(t *testing.T) {
-	for _, archive := range []bool{false, true} {
-		t.Run(map[bool]string{false: "directory", true: "archive"}[archive], func(t *testing.T) {
-			b, remote, key := newDiffDownloadTest(t, archive, false)
-			var release sync.Once
-			cache := make(map[string]*diffRemoteFileDownload)
-			var cacheMu sync.Mutex
-			local := t.TempDir()
-			owner := make(chan diffDownloadResult, 1)
-			ownerDone := make(chan struct{})
-			go func() {
-				defer close(ownerDone)
-				n, err := b.downloadDiffRemoteFile(context.Background(), &cacheMu, cache, key, local)
-				owner <- diffDownloadResult{n, err}
-			}()
-			t.Cleanup(func() {
-				release.Do(func() { close(remote.release) })
-				select {
-				case <-ownerDone:
-				case <-time.After(3 * time.Second):
-					t.Error("owner download did not finish during cleanup")
-				}
+	for _, layout := range diffDownloadLayouts {
+		t.Run(layout.name, func(t *testing.T) {
+			f := newDiffDownloadFixture(t, layout.archive, false)
+
+			owner := f.inBackground(func() (int64, error) {
+				return f.b.downloadDiffRemoteFile(context.Background(), &f.cacheLock, f.cache, f.key, f.local)
 			})
-			select {
-			case <-remote.started:
-			case <-time.After(3 * time.Second):
-				t.Fatal("owner download did not start")
-			}
-			baseCtx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			ctx := &diffDownloadWaitingContext{Context: baseCtx, waiting: make(chan struct{})}
-			waiter := make(chan diffDownloadResult, 1)
-			go func() {
-				n, err := b.downloadDiffRemoteFile(ctx, &cacheMu, cache, key, local)
-				waiter <- diffDownloadResult{n, err}
-			}()
-			select {
-			case <-ctx.waiting:
-			case <-time.After(3 * time.Second):
-				t.Fatal("cached download did not start waiting")
-			}
-			// A pending waiter must not hold the cache lock and block another archive.
-			other := strings.Replace(key, "shared", "other", 1)
-			otherLocal := t.TempDir()
-			otherResult := make(chan diffDownloadResult, 1)
-			go func() {
-				n, err := b.downloadDiffRemoteFile(context.Background(), &cacheMu, cache, other, otherLocal)
-				otherResult <- diffDownloadResult{n, err}
-			}()
-			require.NoError(t, awaitDiffDownload(t, otherResult).err)
-			cancel()
+			waitDiffDownloadSignal(t, f.remote.started, "owner download did not start")
+
+			waiterCtx, cancelWaiter := context.WithCancel(context.Background())
+			defer cancelWaiter()
+			ctx := newDiffDownloadWaitingContext(waiterCtx)
+			waiter := f.inBackground(func() (int64, error) {
+				return f.b.downloadDiffRemoteFile(ctx, &f.cacheLock, f.cache, f.key, f.local)
+			})
+			waitDiffDownloadSignal(t, ctx.waiting, "cached download did not start waiting")
+
+			otherKey := strings.Replace(f.key, "shared", "other", 1)
+			other := f.inBackground(func() (int64, error) {
+				return f.b.downloadDiffRemoteFile(context.Background(), &f.cacheLock, f.cache, otherKey, t.TempDir())
+			})
+			require.NoError(t, awaitDiffDownload(t, other).err, "pending waiter blocked another file")
+
+			cancelWaiter()
 			require.ErrorIs(t, awaitDiffDownload(t, waiter).err, context.Canceled)
-			// Cancelling the waiter must not cancel its owner.
-			release.Do(func() { close(remote.release) })
-			require.NoError(t, awaitDiffDownload(t, owner).err)
-			require.EqualValues(t, 1, remote.calls.Load())
+
+			f.releaseRemote()
+			require.NoError(t, awaitDiffDownload(t, owner).err, "waiter cancellation leaked to owner")
+			require.EqualValues(t, 1, f.remote.calls.Load())
 		})
 	}
 }
 
+// Several callers waiting on one in-flight download all get its outcome,
+// count zero bytes, and the file is downloaded once.
 func TestDownloadDiffRemoteFileConcurrentWaiters(t *testing.T) {
-	for _, archive := range []bool{false, true} {
-		for _, fail := range []bool{false, true} {
-			t.Run(map[bool]string{false: "directory", true: "archive"}[archive]+map[bool]string{false: "/success", true: "/failure"}[fail], func(t *testing.T) {
-				b, remote, key := newDiffDownloadTest(t, archive, fail)
-				cache := make(map[string]*diffRemoteFileDownload)
-				var cacheMu sync.Mutex
-				local := t.TempDir()
-				owner := make(chan diffDownloadResult, 1)
-				go func() {
-					n, err := b.downloadDiffRemoteFile(context.Background(), &cacheMu, cache, key, local)
-					owner <- diffDownloadResult{n, err}
-				}()
-				var release sync.Once
-				defer release.Do(func() { close(remote.release) })
-				select {
-				case <-remote.started:
-				case <-time.After(3 * time.Second):
-					t.Fatal("owner download did not start")
-				}
+	outcomes := []struct {
+		name string
+		fail bool
+	}{
+		{name: "success", fail: false},
+		{name: "failure", fail: true},
+	}
+	for _, layout := range diffDownloadLayouts {
+		for _, outcome := range outcomes {
+			t.Run(layout.name+"/"+outcome.name, func(t *testing.T) {
+				f := newDiffDownloadFixture(t, layout.archive, outcome.fail)
+
+				owner := f.inBackground(func() (int64, error) {
+					return f.b.downloadDiffRemoteFile(context.Background(), &f.cacheLock, f.cache, f.key, f.local)
+				})
+				waitDiffDownloadSignal(t, f.remote.started, "owner download did not start")
+
 				const waiterCount = 4
-				waiters := make(chan diffDownloadResult, waiterCount)
-				for i := 0; i < waiterCount; i++ {
-					ctx := &diffDownloadWaitingContext{Context: context.Background(), waiting: make(chan struct{})}
-					go func() {
-						n, err := b.downloadDiffRemoteFile(ctx, &cacheMu, cache, key, local)
-						waiters <- diffDownloadResult{n, err}
-					}()
-					select {
-					case <-ctx.waiting:
-					case <-time.After(3 * time.Second):
-						t.Fatal("cached download did not start waiting")
-					}
+				waiters := make([]<-chan diffDownloadResult, 0, waiterCount)
+				for range waiterCount {
+					ctx := newDiffDownloadWaitingContext(context.Background())
+					waiters = append(waiters, f.inBackground(func() (int64, error) {
+						return f.b.downloadDiffRemoteFile(ctx, &f.cacheLock, f.cache, f.key, f.local)
+					}))
+					waitDiffDownloadSignal(t, ctx.waiting, "cached download did not start waiting")
 				}
-				release.Do(func() { close(remote.release) })
+
+				f.releaseRemote()
 				first := awaitDiffDownload(t, owner)
-				for i := 0; i < waiterCount; i++ {
-					cached := awaitDiffDownload(t, waiters)
+				if outcome.fail {
+					require.ErrorContains(t, first.err, "unexpected EOF")
+				} else {
+					require.NoError(t, first.err)
+					require.Positive(t, first.bytes)
+				}
+				for _, waiter := range waiters {
+					cached := awaitDiffDownload(t, waiter)
 					require.Zero(t, cached.bytes)
-					if fail {
-						require.ErrorContains(t, first.err, "unexpected EOF")
+					if outcome.fail {
 						require.EqualError(t, cached.err, first.err.Error())
 					} else {
-						require.NoError(t, first.err)
 						require.NoError(t, cached.err)
-						require.Positive(t, first.bytes)
 					}
 				}
-				require.EqualValues(t, 1, remote.calls.Load())
+				require.EqualValues(t, 1, f.remote.calls.Load())
 			})
 		}
 	}
 }
 
+// A successful download is reused by later callers without re-downloading
+// and without counting the same bytes twice.
 func TestDownloadDiffRemoteFileSuccessIsShared(t *testing.T) {
-	for _, archive := range []bool{false, true} {
-		t.Run(map[bool]string{false: "directory", true: "archive"}[archive], func(t *testing.T) {
-			b, remote, key := newDiffDownloadTest(t, archive, false)
-			close(remote.release)
-			cache := make(map[string]*diffRemoteFileDownload)
-			var cacheMu sync.Mutex
-			local := t.TempDir()
-			n, err := b.downloadDiffRemoteFile(context.Background(), &cacheMu, cache, key, local)
+	for _, layout := range diffDownloadLayouts {
+		t.Run(layout.name, func(t *testing.T) {
+			f := newDiffDownloadFixture(t, layout.archive, false)
+			f.releaseRemote()
+
+			n, err := f.b.downloadDiffRemoteFile(context.Background(), &f.cacheLock, f.cache, f.key, f.local)
 			require.NoError(t, err)
 			require.Positive(t, n)
-			for i := 0; i < 3; i++ {
-				n, err = b.downloadDiffRemoteFile(context.Background(), &cacheMu, cache, key, local)
+			for range 3 {
+				n, err = f.b.downloadDiffRemoteFile(context.Background(), &f.cacheLock, f.cache, f.key, f.local)
 				require.NoError(t, err)
 				require.Zero(t, n, "shared downloads must not count the same bytes twice")
 			}
-			require.EqualValues(t, 1, remote.calls.Load())
-			data, err := os.ReadFile(filepath.Join(local, "part.bin"))
+			require.EqualValues(t, 1, f.remote.calls.Load())
+
+			data, err := os.ReadFile(filepath.Join(f.local, "part.bin"))
 			require.NoError(t, err)
 			require.Equal(t, "complete part", string(data))
 		})
