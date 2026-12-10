@@ -3003,7 +3003,7 @@ func (b *Backuper) downloadRequiredPartForRestore(ctx context.Context, requiredB
 			return errors.Errorf("%s.%s %s not found on %s", backupTable.Database, backupTable.Table, part.Name, requiredBackup.BackupName)
 		}
 	}
-	diffRemoteFilesCache := map[string]*sync.Mutex{}
+	diffRemoteFilesCache := map[string]*diffRemoteFileDownload{}
 	diffRemoteFilesLock := &sync.Mutex{}
 	for remoteFile, localDir := range requiredFiles {
 		log.Info().Msgf("restore required part download %s -> %s", remoteFile, localDir)
