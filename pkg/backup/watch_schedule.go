@@ -222,11 +222,19 @@ func (b *Backuper) watchWithSchedules(ctx context.Context, watchInterval, fullIn
 			if listRemoteErr == nil && len(remoteBackups) > 0 {
 				numberBackupsRemote := len(remoteBackups)
 				lastBackupInstance := remoteBackups[numberBackupsRemote-1]
+				numberBackupsRemoteBroken := 0
+				for _, remoteBackup := range remoteBackups {
+					if remoteBackup.Broken != "" {
+						numberBackupsRemoteBroken++
+					}
+				}
 				metrics.LastBackupSizeRemote.Set(float64(lastBackupInstance.GetFullSize()))
 				metrics.NumberBackupsRemote.Set(float64(numberBackupsRemote))
+				metrics.NumberBackupsRemoteBroken.Set(float64(numberBackupsRemoteBroken))
 			} else {
 				metrics.LastBackupSizeRemote.Set(0)
 				metrics.NumberBackupsRemote.Set(0)
+				metrics.NumberBackupsRemoteBroken.Set(0)
 			}
 		}
 		if b.ch.IsOpen {

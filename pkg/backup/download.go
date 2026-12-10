@@ -1699,9 +1699,13 @@ func (b *Backuper) findHardlinkablePartsByHash(ctx context.Context, tables ListO
 	if len(hashes) == 0 {
 		return result, nil
 	}
+	// system.parts reports the parts behind a cache disk under either name, see clickhouse.Disk.Aliases
 	knownDisks := make(common.EmptyMap, len(disks))
 	for _, d := range disks {
 		knownDisks[d.Name] = struct{}{}
+		for _, alias := range d.Aliases {
+			knownDisks[alias] = struct{}{}
+		}
 	}
 	const chunkSize = 1000
 	for chunkStart := 0; chunkStart < len(hashes); chunkStart += chunkSize {
@@ -1803,13 +1807,7 @@ func (b *Backuper) hardlinkFromLiveParts(rows []livePartRow, tolerateStale bool,
 		return candidates[i].Name < candidates[j].Name
 	})
 
-	var localDisk *clickhouse.Disk
-	for i := range disks {
-		if disks[i].Name == candidates[0].Disk {
-			localDisk = &disks[i]
-			break
-		}
-	}
+	localDisk := b.findDiskByName(disks, candidates[0].Disk)
 	if localDisk == nil {
 		return false, 0, errors.Errorf("disk %q from system.parts not found in disks=%v", candidates[0].Disk, disks)
 	}
@@ -1897,7 +1895,7 @@ func (b *Backuper) downloadDiffParts(ctx context.Context, remoteBackup metadata.
 	downloadDiffGroup, downloadDiffCtx := errgroup.WithContext(ctx)
 	downloadDiffGroup.SetLimit(b.downloadPartGroupLimit())
 	missing := &missingParts{}
-	diffRemoteFilesCache := map[string]*sync.Mutex{}
+	diffRemoteFilesCache := map[string]*diffRemoteFileDownload{}
 	diffRemoteFilesLock := &sync.Mutex{}
 	isRebalancedAfterHardLinks := false
 
@@ -2097,7 +2095,12 @@ func (b *Backuper) downloadDiffParts(ctx context.Context, remoteBackup metadata.
 	return downloadedDiffBytes, nil
 }
 
-func (b *Backuper) downloadDiffRemoteFile(ctx context.Context, diffRemoteFilesLock *sync.Mutex, diffRemoteFilesCache map[string]*sync.Mutex, tableRemoteFile string, tableLocalDir string) (int64, error) {
+type diffRemoteFileDownload struct {
+	done chan struct{}
+	err  error
+}
+
+func (b *Backuper) downloadDiffRemoteFile(ctx context.Context, diffRemoteFilesLock *sync.Mutex, diffRemoteFilesCache map[string]*diffRemoteFileDownload, tableRemoteFile string, tableLocalDir string) (downloadedBytes int64, resultErr error) {
 	if b.resume {
 		isProcessed, downloadedBytes, resumeErr := b.resumableState.IsAlreadyProcessed(tableRemoteFile)
 		if resumeErr != nil {
@@ -2108,48 +2111,54 @@ func (b *Backuper) downloadDiffRemoteFile(ctx context.Context, diffRemoteFilesLo
 		}
 	}
 	diffRemoteFilesLock.Lock()
-	namedLock, isCached := diffRemoteFilesCache[tableRemoteFile]
-	downloadedBytes := int64(0)
+	download, isCached := diffRemoteFilesCache[tableRemoteFile]
 	if isCached {
-		namedLock.Lock()
+		diffRemoteFilesLock.Unlock()
 		log.Debug().Msgf("wait download begin %s", tableRemoteFile)
-		diffRemoteFilesLock.Unlock()
-		namedLock.Unlock()
-		log.Debug().Msgf("wait download end %s", tableRemoteFile)
-	} else {
-		log.Debug().Msgf("start download from %s", tableRemoteFile)
-		namedLock = &sync.Mutex{}
-		diffRemoteFilesCache[tableRemoteFile] = namedLock
-		namedLock.Lock()
-		diffRemoteFilesLock.Unlock()
-		if path.Ext(tableRemoteFile) != "" {
-			retry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), b)
-			err := retry.RunCtx(ctx, func(ctx context.Context) error {
-				var downloadErr error
-				downloadedBytes, downloadErr = b.dst.DownloadCompressedStream(ctx, tableRemoteFile, tableLocalDir, b.cfg.General.DownloadMaxBytesPerSecond)
-				return downloadErr
-			})
-			if err != nil {
-				log.Warn().Msgf("DownloadCompressedStream %s -> %s return error: %v", tableRemoteFile, tableLocalDir, err)
-				return 0, errors.Wrap(err, "DownloadCompressedStream")
-			}
-		} else {
-			// remoteFile could be a directory
-			if pathSize, err := b.dst.DownloadPath(ctx, tableRemoteFile, tableLocalDir, b.cfg.General.RetriesOnFailure, b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter, b, b.cfg.General.DownloadMaxBytesPerSecond); err != nil {
-				log.Warn().Msgf("DownloadPath %s -> %s return error: %v", tableRemoteFile, tableLocalDir, err)
-				return 0, errors.Wrap(err, "DownloadPath")
-			} else {
-				atomic.AddInt64(&downloadedBytes, pathSize)
-			}
+		select {
+		case <-download.done:
+			log.Debug().Msgf("wait download end %s", tableRemoteFile)
+			return 0, download.err
+		case <-ctx.Done():
+			return 0, ctx.Err()
 		}
-		namedLock.Unlock()
-		if b.resume {
-			if err := b.resumableState.AppendToState(tableRemoteFile, downloadedBytes); err != nil {
-				return 0, errors.Wrap(err, "resumableState.AppendToState")
-			}
-		}
-		log.Debug().Str("tableRemoteFile", tableRemoteFile).Msgf("finish download")
 	}
+	download = &diffRemoteFileDownload{done: make(chan struct{})}
+	diffRemoteFilesCache[tableRemoteFile] = download
+	diffRemoteFilesLock.Unlock()
+	// Publish the result on every return path, including failed downloads and
+	// resume-state writes. Waiters must not mistake a failed download for success.
+	defer func() {
+		download.err = resultErr
+		close(download.done)
+	}()
+	log.Debug().Msgf("start download from %s", tableRemoteFile)
+	if path.Ext(tableRemoteFile) != "" {
+		retry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), b)
+		err := retry.RunCtx(ctx, func(ctx context.Context) error {
+			var downloadErr error
+			downloadedBytes, downloadErr = b.dst.DownloadCompressedStream(ctx, tableRemoteFile, tableLocalDir, b.cfg.General.DownloadMaxBytesPerSecond)
+			return downloadErr
+		})
+		if err != nil {
+			log.Warn().Msgf("DownloadCompressedStream %s -> %s return error: %v", tableRemoteFile, tableLocalDir, err)
+			return 0, errors.Wrap(err, "DownloadCompressedStream")
+		}
+	} else {
+		// remoteFile could be a directory
+		if pathSize, err := b.dst.DownloadPath(ctx, tableRemoteFile, tableLocalDir, b.cfg.General.RetriesOnFailure, b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter, b, b.cfg.General.DownloadMaxBytesPerSecond); err != nil {
+			log.Warn().Msgf("DownloadPath %s -> %s return error: %v", tableRemoteFile, tableLocalDir, err)
+			return 0, errors.Wrap(err, "DownloadPath")
+		} else {
+			atomic.AddInt64(&downloadedBytes, pathSize)
+		}
+	}
+	if b.resume {
+		if err := b.resumableState.AppendToState(tableRemoteFile, downloadedBytes); err != nil {
+			return 0, errors.Wrap(err, "resumableState.AppendToState")
+		}
+	}
+	log.Debug().Str("tableRemoteFile", tableRemoteFile).Msgf("finish download")
 	return downloadedBytes, nil
 }
 

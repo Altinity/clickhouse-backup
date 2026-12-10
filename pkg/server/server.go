@@ -301,6 +301,11 @@ func (api *APIServer) basicAuthMiddleware(next http.Handler) http.Handler {
 		} else {
 			log.Debug().Msgf("API call %s %s", r.Method, r.URL.Path)
 		}
+		// /health, /metrics and /debug/pprof/* never require api.username/api.password, /metrics and /debug/pprof/* are registered only when enabled
+		if r.URL.Path == "/health" || r.URL.Path == "/metrics" || strings.HasPrefix(r.URL.Path, "/debug/pprof/") {
+			next.ServeHTTP(w, r)
+			return
+		}
 		user, pass, _ := r.BasicAuth()
 		query := r.URL.Query()
 		if u, exist := query["user"]; exist {
@@ -421,7 +426,9 @@ func (api *APIServer) actionsDeleteHandler(row status.ActionRow, args []string, 
 		return actionsResults, ErrAPILocked
 	}
 	commandId, _ := status.Current.Start(row.Command)
-	err := api.newCliApp().Run(context.Background(), append([]string{"clickhouse-backup", "-c", api.configPath, "--command-id", strconv.FormatInt(int64(commandId), 10)}, args...))
+	err, _ := api.metrics.ExecuteWithMetrics("delete", 0, func() error {
+		return api.newCliApp().Run(context.Background(), append([]string{"clickhouse-backup", "-c", api.configPath, "--command-id", strconv.FormatInt(int64(commandId), 10)}, args...))
+	})
 	if err == nil {
 		// refresh metrics before marking the operation as completed so /metrics observers see consistent state
 		if metricsErr := api.UpdateBackupMetrics(context.Background(), args[1] == "local"); metricsErr != nil {

@@ -256,7 +256,7 @@ func (f *FTP) PutFileAbsolute(ctx context.Context, key string, r io.ReadCloser, 
 // tries ProFTPD mod_copy `SITE CPFR`/`SITE CPTO` server-side copy first,
 // then FXP (PASV+PORT, server transfers to itself without client bandwidth),
 // falls back to streaming RETR from one pooled connection into STOR on another
-func (f *FTP) CopyObject(ctx context.Context, srcSize int64, srcBucket, srcKey, dstKey string) (int64, error) {
+func (f *FTP) CopyObject(ctx context.Context, srcSize int64, srcBucket, srcKey, dstKey string, _ SSECustomer) (int64, error) {
 	// non-empty srcBucket means the source lives in a bucket-based storage (object disk),
 	// copy inside the FTP server is impossible, fail fast so callers fall back to streaming
 	if srcBucket != "" {

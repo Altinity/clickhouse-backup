@@ -67,6 +67,13 @@ func TestConfigs(t *testing.T) {
 		env.DockerExecNoError(r, "clickhouse", "clickhouse-backup", "-c", config, "delete", "local", "test_configs_backup")
 		env.DockerExecNoError(r, "clickhouse", "clickhouse-backup", "-c", config, "delete", "remote", "test_configs_backup")
 		env.DockerExecNoError(r, "clickhouse", "rm", "-rfv", "/etc/clickhouse-server/users.d/test_config.xml")
+		// reload, otherwise empty_result_for_aggregation_by_empty_set=1 leaks to the next test which acquires this pooled env
+		env.queryWithNoError(t, r, "SYSTEM RELOAD CONFIG")
+		env.ch.Close()
+		env.connectWithWait(t, r, 1*time.Second, 1*time.Second, 1*time.Minute)
+		settings = ""
+		r.NoError(env.ch.SelectSingleRowNoCtx(&settings, "SELECT value FROM system.settings WHERE name='empty_result_for_aggregation_by_empty_set'"))
+		r.Equal("0", settings, "expect empty_result_for_aggregation_by_empty_set=0 after cleanup")
 
 		env.ch.Close()
 	}

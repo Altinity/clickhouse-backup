@@ -119,11 +119,28 @@ func (b *Backuper) Classify(err error) retrier.Action {
 	}
 	// a missing remote object (404/NoSuchKey/BlobNotFound) will never heal, don't burn the retry budget on it,
 	// see https://github.com/Altinity/clickhouse-backup/issues/1456
+	// the stat of an object this process has just written is the exception, see postUploadStatClassifier
 	if storage.IsNotFoundErr(err) {
 		return retrier.Fail
 	}
 	log.Warn().Err(err).Msgf("Will wait near %s and retry", common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter))
 	return retrier.Retry
+}
+
+// postUploadStatClassifier retries object-not-found on the stat of an object this process has just
+// written, the object may take time to become visible after a successful write,
+// see https://github.com/Altinity/clickhouse-backup/issues/1679
+type postUploadStatClassifier struct {
+	b   *Backuper
+	key string
+}
+
+func (c postUploadStatClassifier) Classify(err error) retrier.Action {
+	if err != nil && storage.IsNotFoundErr(err) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		log.Debug().Err(err).Msgf("%s is not visible yet after upload, will wait near %s and retry", c.key, common.AddRandomJitter(c.b.cfg.General.RetriesDuration, c.b.cfg.General.RetriesJitter))
+		return retrier.Retry
+	}
+	return c.b.Classify(err)
 }
 
 // copyObjectRetryClassifier retries transient server-side CopyObject errors but fails fast
@@ -316,14 +333,10 @@ func (b *Backuper) isDiskTypeObject(diskType string) bool {
 	return diskType == "s3" || diskType == "azure_blob_storage" || diskType == "azure"
 }
 
-// findDiskByName returns the disk with the given name from live system.disks list, nil when absent
+// findDiskByName returns the disk clickhouse-server reports under the given name from live system.disks list, nil
+// when absent. A cache disk and the disk it wraps are one entry of the list, found by either name
 func (b *Backuper) findDiskByName(disks []clickhouse.Disk, diskName string) *clickhouse.Disk {
-	for i := range disks {
-		if disks[i].Name == diskName {
-			return &disks[i]
-		}
-	}
-	return nil
+	return clickhouse.FindDiskByName(disks, diskName)
 }
 
 // isDiskPlain returns true for object storage disks with metadata_type=plain or plain_rewritable:
