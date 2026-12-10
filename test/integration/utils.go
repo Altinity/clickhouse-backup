@@ -1760,3 +1760,14 @@ func (env *TestEnvironment) minioBackupFSPath(r *require.Assertions, configFile,
 	}
 	return p
 }
+
+// readAPIMetric scrapes /metrics and parses the value of a metric without labels
+func readAPIMetric(r *require.Assertions, env *TestEnvironment, metric string) float64 {
+	out, err := env.DockerExecOut("clickhouse-backup", "curl", "-sL", "http://localhost:7171/metrics")
+	r.NoError(err, "%s\nunexpected GET /metrics error: %v", out, err)
+	matches := regexp.MustCompile(`(?m)^` + metric + `\s+(\S+)$`).FindStringSubmatch(out)
+	r.Len(matches, 2, "%s not found in GET /metrics output:\n%s", metric, out)
+	value, err := strconv.ParseFloat(matches[1], 64)
+	r.NoError(err, "unexpected %s value %q", metric, matches[1])
+	return value
+}

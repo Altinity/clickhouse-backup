@@ -504,7 +504,15 @@ func testAPIBackupActions(r *require.Assertions, env *TestEnvironment) {
 		"clickhouse_backup_last_restore_status 1",
 	)
 
+	// delete must update the delete metrics the same way as POST /backup/delete/{where}/{name}
+	successfulDeletes := readAPIMetric(r, env, "clickhouse_backup_successful_deletes")
+	failedDeletes := readAPIMetric(r, env, "clickhouse_backup_failed_deletes")
+	inProgressCommands := readAPIMetric(r, env, "clickhouse_backup_in_progress_commands")
 	runClickHouseClientInsertSystemBackupActions(r, env, []string{"delete local actions_backup1", "delete remote actions_backup1"}, false)
+	r.Equal(successfulDeletes+2, readAPIMetric(r, env, "clickhouse_backup_successful_deletes"), "each delete in system.backup_actions must increment clickhouse_backup_successful_deletes")
+	r.Equal(failedDeletes, readAPIMetric(r, env, "clickhouse_backup_failed_deletes"))
+	r.Equal(float64(1), readAPIMetric(r, env, "clickhouse_backup_last_delete_status"))
+	r.Equal(inProgressCommands, readAPIMetric(r, env, "clickhouse_backup_in_progress_commands"))
 
 	runClickHouseClientInsertSystemBackupActions(r, env, []string{"create actions_backup2"}, true)
 	runClickHouseClientInsertSystemBackupActions(r, env, []string{"upload actions_backup2"}, true)

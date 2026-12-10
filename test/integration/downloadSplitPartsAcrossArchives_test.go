@@ -71,8 +71,10 @@ func TestDownloadSplitPartsAcrossArchives(t *testing.T) {
 	createTable := func(name string) {
 		env.queryWithNoError(t, r, fmt.Sprintf("CREATE TABLE %s (id UInt64, s String, f Float64, d Date, a Array(UInt8), n Nullable(Int64)) ENGINE=MergeTree() ORDER BY id%s", name, wideSettings))
 	}
+	// a big part left on a long-lived server raises rowsPerPart above min_insert_block_size_rows (1048449),
+	// squash the whole INSERT into one block, so one INSERT always makes one part
 	insert := func(name string, from, count uint64) {
-		env.queryWithNoError(t, r, fmt.Sprintf("INSERT INTO %s SELECT number, toString(cityHash64(number)), number / 7, toDate('2026-01-01') + number %% 300, range(number %% 10), if(number %% 3 = 0, NULL, toInt64(number)) FROM numbers(%d, %d)", name, from, count))
+		env.queryWithNoError(t, r, fmt.Sprintf("INSERT INTO %s SELECT number, toString(cityHash64(number)), number / 7, toDate('2026-01-01') + number %% 300, range(number %% 10), if(number %% 3 = 0, NULL, toInt64(number)) FROM numbers(%d, %d) SETTINGS min_insert_block_size_rows=%d, min_insert_block_size_bytes=0", name, from, count, count))
 	}
 	partsBytesQuery := "SELECT %s(bytes_on_disk) FROM system.parts WHERE active %s SETTINGS empty_result_for_aggregation_by_empty_set=0"
 	env.queryWithNoError(t, r, "CREATE DATABASE IF NOT EXISTS "+dbName)
