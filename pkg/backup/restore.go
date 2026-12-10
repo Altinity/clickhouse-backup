@@ -136,7 +136,7 @@ func (b *Backuper) Restore(backupName, tablePattern string, databaseMapping, tab
 	}
 	//clean partially downloaded requiredBackup
 	if backupMetadata.RequiredBackup != "" {
-		if err = b.cleanPartialRequiredBackup(ctx, disks, backupMetadata.BackupName, backupMetadata.RequiredBackup); err != nil {
+		if err = b.cleanPartialRequiredBackup(ctx, disks, backupMetadata.BackupName); err != nil {
 			return errors.Wrap(err, "cleanPartialRequiredBackup")
 		}
 	}
@@ -2963,6 +2963,12 @@ func (b *Backuper) readLocalTableMetadata(backupName, database, table string) (*
 }
 
 func (b *Backuper) downloadRequiredPartForRestore(ctx context.Context, requiredBackup metadata.BackupMetadata, requiredTable metadata.TableMetadata, backupTable metadata.TableMetadata, remoteDisk string, part metadata.Part, activeDisk, dstPath, dbAndTableDir string, diskMap map[string]string) error {
+	// the part is downloaded into the required backup directory and hardlinked from it, https://github.com/Altinity/clickhouse-backup/issues/1634
+	unlockBackupDir, err := lockBackupDir(b.DefaultDataPath, requiredBackup.BackupName)
+	if err != nil {
+		return errors.Wrap(err, "lockBackupDir")
+	}
+	defer unlockBackupDir()
 	requiredFiles, err, found := b.findRestoreRequiredPartRemote(ctx, requiredBackup, backupTable, activeDisk, remoteDisk, part, diskMap)
 	if !found {
 		requiredFiles, err, found = b.findRestoreRequiredPartRemote(ctx, requiredBackup, backupTable, activeDisk, activeDisk, part, diskMap)

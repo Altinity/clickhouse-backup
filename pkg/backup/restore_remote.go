@@ -229,6 +229,12 @@ func (b *Backuper) restoreFromRemoteStreaming(backupName, tablePattern string, d
 			return err
 		}
 	}
+	// the backup has no metadata.json until the table metadata is downloaded, https://github.com/Altinity/clickhouse-backup/issues/1634
+	unlockBackupDir, err := lockBackupDir(b.DefaultDataPath, backupName)
+	if err != nil {
+		return pkgerrors.Wrap(err, "lockBackupDir")
+	}
+	defer unlockBackupDir()
 
 	if !schemaOnly && !b.cfg.General.DownloadByPart && remoteBackup.RequiredBackup != "" {
 		// same as Download: without download_by_part the whole required backup is downloaded first, see issue #1384
@@ -318,15 +324,10 @@ func (b *Backuper) restoreFromRemoteStreaming(backupName, tablePattern string, d
 			}
 		}
 	}
-	// RemoveBackupLocal replaces and closes b.dst when object disks present, so the download destination is put back
 	closeResumableState()
-	parentDst := b.dst
-	defer func() {
-		b.dst = parentDst
-	}()
 	//clean partially downloaded requiredBackup
 	if remoteBackup.RequiredBackup != "" {
-		if err = b.cleanPartialRequiredBackup(ctx, disks, backupName, remoteBackup.RequiredBackup); err != nil {
+		if err = b.cleanPartialRequiredBackup(ctx, disks, backupName); err != nil {
 			return pkgerrors.Wrap(err, "cleanPartialRequiredBackup")
 		}
 	}

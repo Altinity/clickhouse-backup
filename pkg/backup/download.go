@@ -194,6 +194,12 @@ func (b *Backuper) Download(backupName string, tablePattern string, partitions [
 	if b.DryRun {
 		return b.dryRunDownload(ctx, remoteBackup, disks, tablesForDownload, tablePattern, partitions, schemaOnly, rbacOnly, configsOnly, namedCollectionsOnly, hardlinkExistsFiles)
 	}
+	// the backup has no metadata.json until downloadEpilogue, https://github.com/Altinity/clickhouse-backup/issues/1634
+	unlockBackupDir, err := lockBackupDir(b.DefaultDataPath, backupName)
+	if err != nil {
+		return errors.Wrap(err, "lockBackupDir")
+	}
+	defer unlockBackupDir()
 
 	if !schemaOnly && !b.cfg.General.DownloadByPart && remoteBackup.RequiredBackup != "" {
 		// The recursive Download reuses this *Backuper and its initDisksPathsAndBackupDestination
@@ -482,7 +488,7 @@ func (b *Backuper) downloadEpilogue(ctx context.Context, backupName string, remo
 
 	//clean partially downloaded requiredBackup
 	if remoteBackup.RequiredBackup != "" {
-		if err = b.cleanPartialRequiredBackup(ctx, disks, remoteBackup.BackupName, remoteBackup.RequiredBackup); err != nil {
+		if err = b.cleanPartialRequiredBackup(ctx, disks, remoteBackup.BackupName); err != nil {
 			return errors.Wrap(err, "cleanPartialRequiredBackup")
 		}
 	}
@@ -1920,6 +1926,12 @@ func (b *Backuper) downloadDiffParts(ctx context.Context, remoteBackup metadata.
 	}
 	var requiredTable *metadata.TableMetadata
 	if hasRequiredParts {
+		// required parts are hardlinked from the required backup directory, https://github.com/Altinity/clickhouse-backup/issues/1634
+		unlockRequiredDir, lockErr := lockBackupDir(b.DefaultDataPath, requiredBackup.BackupName)
+		if lockErr != nil {
+			return 0, errors.Wrap(lockErr, "lockBackupDir")
+		}
+		defer unlockRequiredDir()
 		requiredTable, err = b.readRequiredTableMetadata(ctx, requiredBackup.BackupName, metadata.TableTitle{Database: table.Database, Table: table.Table})
 		if err != nil {
 			log.Warn().Msgf("readRequiredTableMetadata %s / %s.%s return error", requiredBackup.BackupName, table.Database, table.Table)
@@ -2024,6 +2036,12 @@ func (b *Backuper) downloadDiffParts(ctx context.Context, remoteBackup metadata.
 					}
 					pathDiffBytes := int64(0)
 					for tableRemoteFile, tableLocalDir := range tableRemoteFiles {
+						// the part may come from a deeper backup of the required chain, its directory is locked until the part is hardlinked
+						unlockStagingDir, lockErr := lockBackupDir(b.DefaultDataPath, strings.SplitN(tableRemoteFile, "/", 2)[0])
+						if lockErr != nil {
+							return errors.Wrap(lockErr, "lockBackupDir")
+						}
+						defer unlockStagingDir()
 						fileDiffBytes, downloadErr := b.downloadDiffRemoteFile(downloadDiffCtx, diffRemoteFilesLock, diffRemoteFilesCache, tableRemoteFile, tableLocalDir)
 						if downloadErr != nil {
 							if b.skipMissingPart(downloadErr, missing, table, capturedDisk, partForDownload.Name, tableRemoteFile) {

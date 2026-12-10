@@ -163,10 +163,11 @@ func (b *Backuper) createToRemoteStreaming(ctx context.Context, backupName, diff
 // (limited by general.upload_concurrency) through a channel, each uploaded table is removed locally right away,
 // finally rewrites metadata.json with real sizes and runs uploadEpilogue with deleteSource=true
 func (b *Backuper) createAndUploadStreaming(ctx context.Context, backupName, diffFrom, diffFromRemote, tablePattern string, partitions, skipProjections []string, backupVersion string, p *createPrologueResult, backupRBACSize, backupConfigSize, backupNamedCollectionsSize uint64, startBackup time.Time, version int) error {
-	backupPath, err := b.createBackupDirs(backupName, p.disks)
+	backupPath, unlockBackupDir, err := b.createBackupDirs(backupName, p.disks)
 	if err != nil {
 		return err
 	}
+	defer unlockBackupDir()
 	if err = b.validateObjectDiskConfigIfNecessary(b.isObjectDiskContainsTables(p.tables, p.disks, p.doBackupData)); err != nil {
 		return err
 	}
