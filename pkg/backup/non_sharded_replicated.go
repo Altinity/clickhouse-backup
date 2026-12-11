@@ -108,33 +108,44 @@ func shardedMacrosWithSameValues(declared []string, used map[string]struct{}, ma
 }
 
 // getShardMacros reads system.macros from one replica of each shard, cluster() fails over between replicas of a shard
-// and fails when all replicas of a shard are unavailable
+// and fails when all replicas of a shard are unavailable.
+// One query reads the host name and system.macros, so they come from the same replica, two cluster() queries can pick
+// different replicas of one shard, https://github.com/Altinity/clickhouse-backup/issues/1702
+// LEFT JOIN of a subquery runs on each replica and keeps a replica with empty system.macros as one row with an empty macro,
+// ifNull keeps the columns String when the profile sets join_use_nulls=1
 func (b *Backuper) getShardMacros(ctx context.Context, cluster string) (shardMacros, error) {
-	var hosts []struct {
-		Host string `ch:"host"`
+	var rows []shardMacroRow
+	query := fmt.Sprintf(
+		"SELECT hostName() AS host, ifNull(m.macro, '') AS macro, ifNull(m.substitution, '') AS substitution "+
+			"FROM cluster(%s, system.one) AS o "+
+			"LEFT JOIN (SELECT toUInt8(0) AS dummy, macro, substitution FROM system.macros) AS m USING dummy",
+		chQuote(cluster),
+	)
+	if err := b.ch.SelectContext(ctx, &rows, query); err != nil {
+		return nil, errors.Wrapf(err, "can't read hosts of cluster '%s' with their system.macros", cluster)
 	}
-	if err := b.ch.SelectContext(ctx, &hosts, fmt.Sprintf("SELECT hostName() AS host FROM cluster(%s, system.one)", chQuote(cluster))); err != nil {
-		return nil, errors.Wrapf(err, "can't read hosts of cluster '%s'", cluster)
-	}
-	var rows []struct {
-		Host         string `ch:"host"`
-		Macro        string `ch:"macro"`
-		Substitution string `ch:"substitution"`
-	}
-	if err := b.ch.SelectContext(ctx, &rows, fmt.Sprintf("SELECT hostName() AS host, macro, substitution FROM cluster(%s, system.macros)", chQuote(cluster))); err != nil {
-		return nil, errors.Wrapf(err, "can't read system.macros of cluster '%s'", cluster)
-	}
-	macros := make(shardMacros, len(hosts))
-	for _, h := range hosts {
-		macros[h.Host] = map[string]string{}
-	}
+	return shardMacrosFromRows(rows), nil
+}
+
+// shardMacroRow is one row of getShardMacros
+type shardMacroRow struct {
+	Host         string `ch:"host"`
+	Macro        string `ch:"macro"`
+	Substitution string `ch:"substitution"`
+}
+
+// shardMacrosFromRows groups the rows by host, a row with an empty macro is a replica with empty system.macros
+func shardMacrosFromRows(rows []shardMacroRow) shardMacros {
+	macros := shardMacros{}
 	for _, row := range rows {
 		if _, exists := macros[row.Host]; !exists {
 			macros[row.Host] = map[string]string{}
 		}
-		macros[row.Host][row.Macro] = row.Substitution
+		if row.Macro != "" {
+			macros[row.Host][row.Macro] = row.Substitution
+		}
 	}
-	return macros, nil
+	return macros
 }
 
 // clusterReplica is one row of system.clusters

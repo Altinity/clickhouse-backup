@@ -305,10 +305,11 @@ func (b *Backuper) createConfigsNamedCollectionsAndRBACIfNecessary(ctx context.C
 }
 
 func (b *Backuper) createBackupLocal(ctx context.Context, backupName, diffFromRemote, backupVersion, tablePattern string, partitions, skipProjections []string, p *createPrologueResult, backupRBACSize, backupConfigSize, backupNamedCollectionsSize uint64, startBackup time.Time, version int) error {
-	backupPath, err := b.createBackupDirs(backupName, p.disks)
+	backupPath, unlockBackupDir, err := b.createBackupDirs(backupName, p.disks)
 	if err != nil {
 		return err
 	}
+	defer unlockBackupDir()
 	isObjectDiskContainsTables := b.isObjectDiskContainsTables(p.tables, p.disks, p.doBackupData)
 	if err = b.validateObjectDiskConfigIfNecessary(isObjectDiskContainsTables); err != nil {
 		return err
@@ -380,28 +381,33 @@ func (b *Backuper) createBackupLocal(ctx context.Context, backupName, diffFromRe
 }
 
 // createBackupDirs creates `backup` dir on every disk and the backup dir on the default disk,
-// fails when the backup metadata.json already exists unless --resume is active
-func (b *Backuper) createBackupDirs(backupName string, disks []clickhouse.Disk) (string, error) {
+// fails when the backup metadata.json already exists unless --resume is active, the returned function releases
+// the backup directory lock which protects it from cleanPartialRequiredBackup of other processes until metadata.json is written
+func (b *Backuper) createBackupDirs(backupName string, disks []clickhouse.Disk) (string, func(), error) {
 	// Create backup dir on all clickhouse disks
 	for _, disk := range disks {
 		if err := filesystemhelper.Mkdir(path.Join(disk.Path, "backup"), b.ch, disks); err != nil {
-			return "", errors.Wrap(err, "filesystemhelper.Mkdir")
+			return "", nil, errors.Wrap(err, "filesystemhelper.Mkdir")
 		}
 	}
 	backupPath := path.Join(b.DefaultDataPath, "backup", backupName)
 	if _, err := os.Stat(path.Join(backupPath, "metadata.json")); err == nil || !os.IsNotExist(err) {
 		if !b.resume {
-			return "", errors.Errorf("'%s' medatata.json already exists", backupName)
+			return "", nil, errors.Errorf("'%s' medatata.json already exists", backupName)
 		}
 		log.Warn().Msgf("'%s' medatata.json already exists, will overwrite and resume object disk data upload", backupName)
 	}
 	if _, err := os.Stat(backupPath); os.IsNotExist(err) {
 		if err = filesystemhelper.Mkdir(backupPath, b.ch, disks); err != nil {
 			log.Error().Msgf("can't create directory %s: %v", backupPath, err)
-			return "", errors.Wrap(err, "filesystemhelper.Mkdir backupPath")
+			return "", nil, errors.Wrap(err, "filesystemhelper.Mkdir backupPath")
 		}
 	}
-	return backupPath, nil
+	unlockBackupDir, err := lockBackupDir(b.DefaultDataPath, backupName)
+	if err != nil {
+		return "", nil, errors.Wrap(err, "lockBackupDir")
+	}
+	return backupPath, unlockBackupDir, nil
 }
 
 // isObjectDiskContainsTables reports whether any table to back up has data on an object, encrypted object or plain disk,
@@ -1576,6 +1582,7 @@ func (b *Backuper) uploadObjectDiskParts(ctx context.Context, backupName string,
 		return 0, nil, errors.Errorf("uploadObjectDiskParts: %s not present in object_disk.DisksConnections", disk.Name)
 	}
 	srcBucket := srcDiskConnection.GetRemoteBucket()
+	srcSSEC := storage.SSECustomerOf(srcDiskConnection.GetRemoteStorage())
 	var objectDiskPath string
 	if objectDiskPath, err = b.getObjectDiskPath(); err != nil {
 		return 0, nil, errors.Wrap(err, "b.getObjectDiskPath")
@@ -1665,7 +1672,7 @@ func (b *Backuper) uploadObjectDiskParts(ctx context.Context, backupName string,
 					retry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), b)
 					copyObjectErr = retry.RunCtx(uploadCtx, func(ctx context.Context) error {
 						// WithoutCancel: server-side copy continues after client cancel, let it finish so abort cleanup sees dstKey
-						if objSize, err = b.dst.CopyObject(context.WithoutCancel(ctx), storageObject.ObjectSize, srcBucket, srcKey, dstKey); err != nil {
+						if objSize, err = b.dst.CopyObject(context.WithoutCancel(ctx), storageObject.ObjectSize, srcBucket, srcKey, dstKey, srcSSEC); err != nil {
 							return err
 						}
 						return nil
@@ -1683,7 +1690,7 @@ func (b *Backuper) uploadObjectDiskParts(ctx context.Context, backupName string,
 						copyObjectErr = copyRetry.RunCtx(uploadCtx, func(ctx context.Context) error {
 							var copyErr error
 							// WithoutCancel: server-side copy continues after client cancel, let it finish so abort cleanup sees dstKey
-							objSize, copyErr = b.dst.CopyObject(context.WithoutCancel(ctx), storageObject.ObjectSize, srcBucket, srcKey, dstKey)
+							objSize, copyErr = b.dst.CopyObject(context.WithoutCancel(ctx), storageObject.ObjectSize, srcBucket, srcKey, dstKey, srcSSEC)
 							return copyErr
 						})
 						if copyObjectErr != nil {
@@ -1834,8 +1841,9 @@ func (b *Backuper) getPlainPolicyParts(ctx context.Context, table *clickhouse.Ta
 // filterPlainPolicyParts keeps the parts of the requested partitions and checks that every one of them lives on a
 // disk which can be snapshotted without FREEZE: a plain disk, or a disk with complete local files. A part on any
 // other disk is rejected: an object disk with local metadata protects its blobs with the hardlink counter inside the
-// metadata files, which only FREEZE maintains. A cache disk over such a disk is reported by system.parts under its
-// own name while GetDisks lists it under the underlying disk name, so an unknown disk name is the same case
+// metadata files, which only FREEZE maintains. system.parts reports a part behind a cache disk under the name of the
+// cache disk (26.8) or of the disk it wraps (25.8) while GetDisks lists the pair once, under the wrapped disk name:
+// DiskName of the returned parts is rewritten to that name, the one the disk has in the backup
 func (b *Backuper) filterPlainPolicyParts(table *clickhouse.Table, parts []activePart, diskList []clickhouse.Disk, partitionsIdsMap common.EmptyMap) ([]activePart, error) {
 	filtered := make([]activePart, 0, len(parts))
 	for _, part := range parts {
@@ -1844,11 +1852,16 @@ func (b *Backuper) filterPlainPolicyParts(table *clickhouse.Table, parts []activ
 		}
 		disk := b.findDiskByName(diskList, part.DiskName)
 		if disk == nil {
-			return nil, errors.Errorf("`%s`.`%s` have parts on plain disks and on disk %s which is not a local disk of system.disks (a cache disk over object storage is listed under the underlying disk name), only local disks are supported next to plain disks in one storage policy", table.Database, table.Name, part.DiskName)
+			return nil, errors.Errorf("`%s`.`%s` have parts on plain disks and on disk %s which is absent in system.disks, only local disks are supported next to plain disks in one storage policy", table.Database, table.Name, part.DiskName)
 		}
 		if !b.isDiskPlain(*disk) && !b.isDiskLocal(*disk, diskList) {
-			return nil, errors.Errorf("`%s`.`%s` have parts on plain disks and on disk %s of type %s, only local disks are supported next to plain disks in one storage policy", table.Database, table.Name, disk.Name, disk.Type)
+			reportedAs := ""
+			if part.DiskName != disk.Name {
+				reportedAs = fmt.Sprintf(" (system.parts reports it as %s)", part.DiskName)
+			}
+			return nil, errors.Errorf("`%s`.`%s` have parts on plain disks and on disk %s%s of type %s, only local disks are supported next to plain disks in one storage policy", table.Database, table.Name, disk.Name, reportedAs, disk.Type)
 		}
+		part.DiskName = disk.Name
 		filtered = append(filtered, part)
 	}
 	return filtered, nil
@@ -1979,6 +1992,7 @@ func (b *Backuper) uploadPlainDiskParts(ctx context.Context, backupName string, 
 		return nil, 0, errors.Wrap(err, "b.getObjectDiskPath")
 	}
 	srcBucket := srcDiskConnection.GetRemoteBucket()
+	srcSSEC := storage.SSECustomerOf(srcDiskConnection.GetRemoteStorage())
 	dbAndTableDir := path.Join(common.TablePathEncode(table.Database), common.TablePathEncode(table.Name))
 	uploadPlainDiskPartsWorkingGroup, uploadCtx := errgroup.WithContext(ctx)
 	uploadPlainDiskPartsWorkingGroup.SetLimit(int(b.cfg.General.ObjectDiskServerSideCopyConcurrency))
@@ -2013,7 +2027,7 @@ func (b *Backuper) uploadPlainDiskParts(ctx context.Context, backupName string, 
 				copyRetry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), copyObjectRetryClassifier{b: b})
 				copyObjectErr = copyRetry.RunCtx(uploadCtx, func(ctx context.Context) error {
 					// WithoutCancel: server-side copy continues after client cancel, let it finish so abort cleanup sees dstKey
-					_, copyErr := b.dst.CopyObject(context.WithoutCancel(ctx), capturedSize, srcBucket, srcKey, dstKey)
+					_, copyErr := b.dst.CopyObject(context.WithoutCancel(ctx), capturedSize, srcBucket, srcKey, dstKey, srcSSEC)
 					return copyErr
 				})
 				if copyObjectErr != nil && !b.cfg.General.AllowObjectDiskStreaming {

@@ -2963,6 +2963,12 @@ func (b *Backuper) readLocalTableMetadata(backupName, database, table string) (*
 }
 
 func (b *Backuper) downloadRequiredPartForRestore(ctx context.Context, requiredBackup metadata.BackupMetadata, requiredTable metadata.TableMetadata, backupTable metadata.TableMetadata, remoteDisk string, part metadata.Part, activeDisk, dstPath, dbAndTableDir string, diskMap map[string]string) error {
+	// the part is downloaded into the required backup directory and hardlinked from it, https://github.com/Altinity/clickhouse-backup/issues/1634
+	unlockBackupDir, err := lockBackupDir(b.DefaultDataPath, requiredBackup.BackupName)
+	if err != nil {
+		return errors.Wrap(err, "lockBackupDir")
+	}
+	defer unlockBackupDir()
 	requiredFiles, err, found := b.findRestoreRequiredPartRemote(ctx, requiredBackup, backupTable, activeDisk, remoteDisk, part, diskMap)
 	if !found {
 		requiredFiles, err, found = b.findRestoreRequiredPartRemote(ctx, requiredBackup, backupTable, activeDisk, activeDisk, part, diskMap)
@@ -3003,7 +3009,7 @@ func (b *Backuper) downloadRequiredPartForRestore(ctx context.Context, requiredB
 			return errors.Errorf("%s.%s %s not found on %s", backupTable.Database, backupTable.Table, part.Name, requiredBackup.BackupName)
 		}
 	}
-	diffRemoteFilesCache := map[string]*sync.Mutex{}
+	diffRemoteFilesCache := map[string]*diffRemoteFileDownload{}
 	diffRemoteFilesLock := &sync.Mutex{}
 	for remoteFile, localDir := range requiredFiles {
 		log.Info().Msgf("restore required part download %s -> %s", remoteFile, localDir)
@@ -3184,7 +3190,7 @@ func (b *Backuper) restorePlainDiskParts(ctx context.Context, backupName string,
 					retry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), copyObjectRetryClassifier{b: b})
 					copyObjectErr = retry.RunCtx(ctx, func(ctx context.Context) error {
 						var retryErr error
-						copiedSize, retryErr = object_disk.CopyObject(ctx, diskName, fileSize, srcBucket, srcKey, dstObjectPath)
+						copiedSize, retryErr = object_disk.CopyObject(ctx, diskName, fileSize, srcBucket, srcKey, dstObjectPath, storage.SSECustomerOf(b.dst))
 						return retryErr
 					})
 				}
@@ -3443,7 +3449,7 @@ func (b *Backuper) downloadObjectDiskParts(ctx context.Context, backupName strin
 								retry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), b)
 								copyObjectErr = retry.RunCtx(downloadCtx, func(ctx context.Context) error {
 									var retryErr error
-									copiedSize, retryErr = object_disk.CopyObject(downloadCtx, dstDiskName, storageObject.ObjectSize, srcBucket, srcKey, dstObjectPath)
+									copiedSize, retryErr = object_disk.CopyObject(downloadCtx, dstDiskName, storageObject.ObjectSize, srcBucket, srcKey, dstObjectPath, storage.SSECustomerOf(b.dst))
 									return retryErr
 								})
 								if copyObjectErr != nil {
@@ -3452,7 +3458,7 @@ func (b *Backuper) downloadObjectDiskParts(ctx context.Context, backupName strin
 							} else {
 								copyObjectErr = nil
 								if srcBucket != "" && !isCopyFailed.Load() {
-									copiedSize, copyObjectErr = object_disk.CopyObject(downloadCtx, dstDiskName, storageObject.ObjectSize, srcBucket, srcKey, dstObjectPath)
+									copiedSize, copyObjectErr = object_disk.CopyObject(downloadCtx, dstDiskName, storageObject.ObjectSize, srcBucket, srcKey, dstObjectPath, storage.SSECustomerOf(b.dst))
 									if copyObjectErr != nil {
 										isCopyFailed.Store(true)
 										log.Warn().Msgf("object_disk.CopyObject `%s`.`%s` error: %v, will try streaming via local memory (possible high network traffic)", backupTable.Database, backupTable.Table, copyObjectErr)

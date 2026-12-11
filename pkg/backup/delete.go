@@ -290,7 +290,6 @@ func (b *Backuper) RemoveBackupLocal(ctx context.Context, backupName string, dis
 	if err != nil {
 		return errors.Wrap(err, "b.GetLocalBackups")
 	}
-	hasObjectDisks := b.hasObjectDisksLocal(backupList, backupName, disks)
 	var backup *LocalBackup
 	for _, item := range backupList {
 		if item.BackupName == backupName {
@@ -314,6 +313,26 @@ func (b *Backuper) RemoveBackupLocal(ctx context.Context, backupName string, dis
 			)
 		}
 	}
+	if err = b.removeBackupLocal(ctx, *backup, backupList, disks); err != nil {
+		return err
+	}
+	log.Info().Str("operation", "delete").
+		Str("location", "local").
+		Str("backup", backupName).
+		Str("duration", utils.HumanizeDuration(time.Since(start))).
+		Msg("done")
+	return nil
+}
+
+// removeBackupLocal deletes backup from local disks, b.dst and b.isEmbedded of the caller are kept,
+// ClickHouse connection and backupList are provided by the caller
+func (b *Backuper) removeBackupLocal(ctx context.Context, backup LocalBackup, backupList []LocalBackup, disks []clickhouse.Disk) error {
+	backupName := backup.BackupName
+	prevDst, prevIsEmbedded := b.dst, b.isEmbedded
+	defer func() {
+		b.dst, b.isEmbedded = prevDst, prevIsEmbedded
+	}()
+	hasObjectDisks := b.hasObjectDisksLocal(backupList, backupName, disks)
 	b.isEmbedded = strings.Contains(backup.Tags, "embedded")
 	if hasObjectDisks || (b.isEmbedded && b.cfg.ClickHouse.EmbeddedBackupDisk == "") {
 		bd, err := storage.NewBackupDestination(ctx, b.cfg, b.ch, backupName)
@@ -331,7 +350,7 @@ func (b *Backuper) RemoveBackupLocal(ctx context.Context, backupName string, dis
 		}()
 		b.dst = bd
 	}
-	err = b.cleanEmbeddedAndObjectDiskLocalIfSameRemoteNotPresent(ctx, backupName, disks, *backup, hasObjectDisks)
+	err := b.cleanEmbeddedAndObjectDiskLocalIfSameRemoteNotPresent(ctx, backupName, disks, backup, hasObjectDisks)
 	if err != nil {
 		return errors.Wrap(err, "cleanEmbeddedAndObjectDiskLocalIfSameRemoteNotPresent")
 	}
@@ -349,11 +368,6 @@ func (b *Backuper) RemoveBackupLocal(ctx context.Context, backupName string, dis
 			return errors.Wrap(err, "os.RemoveAll backupPath")
 		}
 	}
-	log.Info().Str("operation", "delete").
-		Str("location", "local").
-		Str("backup", backupName).
-		Str("duration", utils.HumanizeDuration(time.Since(start))).
-		Msg("done")
 	return nil
 }
 
@@ -374,6 +388,10 @@ func (b *Backuper) removeTableLocal(backupName string, dbAndTableDir string, dis
 }
 
 func (b *Backuper) cleanEmbeddedAndObjectDiskLocalIfSameRemoteNotPresent(ctx context.Context, backupName string, disks []clickhouse.Disk, backup LocalBackup, hasObjectDisks bool) error {
+	// nothing to clean outside local disks, skip listing remote backups
+	if !hasObjectDisks && !b.isEmbedded {
+		return nil
+	}
 	skip, err := b.skipIfTheSameRemoteBackupPresent(ctx, backup.BackupName, backup.Tags)
 	log.Debug().Str("backupName", backup.BackupName).Str("tags", backup.Tags).Msgf("b.skipIfTheSameRemoteBackupPresent return skip=%v", skip)
 	if err != nil {
@@ -1178,19 +1196,32 @@ func (b *Backuper) findOrphanTopLevelNames(ctx context.Context, bd *storage.Back
 	return out, nil
 }
 
+// cleanPartialRequiredBackup removes local backups without metadata.json left by required parts downloads,
+// a directory locked by another process which still writes into it is skipped, see https://github.com/Altinity/clickhouse-backup/issues/1634
 func (b *Backuper) cleanPartialRequiredBackup(ctx context.Context, disks []clickhouse.Disk, currentBackupName string) error {
-	if localBackups, _, err := b.GetLocalBackups(ctx, disks); err == nil {
-		for _, localBackup := range localBackups {
-			if localBackup.BackupName != currentBackupName && localBackup.DataSize+localBackup.CompressedSize+localBackup.MetadataSize+localBackup.RBACSize == 0 {
-				if err = b.RemoveBackupLocal(ctx, localBackup.BackupName, disks, true); err != nil {
-					return errors.Wrapf(err, "CleanPartialRequiredBackups %s -> RemoveBackupLocal cleaning error", localBackup.BackupName)
-				}
-
-				log.Info().Msgf("CleanPartialRequiredBackups %s deleted", localBackup.BackupName)
-			}
-		}
-	} else {
+	localBackups, _, err := b.GetLocalBackups(ctx, disks)
+	if err != nil {
 		return errors.Wrap(err, "CleanPartialRequiredBackups -> GetLocalBackups cleaning error")
+	}
+	for _, localBackup := range localBackups {
+		if localBackup.BackupName == currentBackupName || localBackup.DataSize+localBackup.CompressedSize+localBackup.MetadataSize+localBackup.RBACSize != 0 {
+			continue
+		}
+		lockPath := backupDirLockPath(b.DefaultDataPath, localBackup.BackupName)
+		lockFile, lockErr := tryLockBackupDirExclusive(b.DefaultDataPath, localBackup.BackupName)
+		if lockErr != nil {
+			return errors.Wrapf(lockErr, "CleanPartialRequiredBackups %s -> tryLockBackupDirExclusive", localBackup.BackupName)
+		}
+		if lockFile == nil {
+			log.Info().Msgf("CleanPartialRequiredBackups %s skipped, another process still works with it", localBackup.BackupName)
+			continue
+		}
+		err = b.removeBackupLocal(ctx, localBackup, localBackups, disks)
+		closeBackupDirLock(lockFile, lockPath)
+		if err != nil {
+			return errors.Wrapf(err, "CleanPartialRequiredBackups %s -> removeBackupLocal cleaning error", localBackup.BackupName)
+		}
+		log.Info().Msgf("CleanPartialRequiredBackups %s deleted", localBackup.BackupName)
 	}
 	return nil
 }

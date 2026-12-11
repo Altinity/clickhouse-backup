@@ -301,6 +301,11 @@ func (api *APIServer) basicAuthMiddleware(next http.Handler) http.Handler {
 		} else {
 			log.Debug().Msgf("API call %s %s", r.Method, r.URL.Path)
 		}
+		// /health, /metrics and /debug/pprof/* never require api.username/api.password, /metrics and /debug/pprof/* are registered only when enabled
+		if r.URL.Path == "/health" || r.URL.Path == "/metrics" || strings.HasPrefix(r.URL.Path, "/debug/pprof/") {
+			next.ServeHTTP(w, r)
+			return
+		}
 		user, pass, _ := r.BasicAuth()
 		query := r.URL.Query()
 		if u, exist := query["user"]; exist {

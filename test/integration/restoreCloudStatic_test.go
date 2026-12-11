@@ -219,7 +219,7 @@ func TestRestoreRemoteCloudStaticAutoDetect(t *testing.T) {
 	r.NoError(s3Client.Connect(ctx))
 	defer deleteCloudBackup(r, s3Client, remotePath)
 	r.NoError(s3Client.WalkAbsolute(ctx, staticCloudBackupPrefix, true, func(ctx context.Context, f storage.RemoteFile) error {
-		_, err := s3Client.CopyObject(ctx, f.Size(), bucket, path.Join(staticCloudBackupPrefix, f.Name()), path.Join(remotePath, cloudBackupName, f.Name()))
+		_, err := s3Client.CopyObject(ctx, f.Size(), bucket, path.Join(staticCloudBackupPrefix, f.Name()), path.Join(remotePath, cloudBackupName, f.Name()), storage.SSECustomer{})
 		return err
 	}))
 
@@ -237,6 +237,7 @@ func TestRestoreRemoteCloudStaticAutoDetect(t *testing.T) {
   remote_storage: s3
   backups_to_keep_remote: 1
 ` + cloudTestClickHouseYAML + `
+  complete_resumable_after_restart: false
 s3:
   access_key: ${QA_AWS_CLOUD_ACCESS_KEY}
   secret_key: ${QA_AWS_CLOUD_SECRET_KEY}

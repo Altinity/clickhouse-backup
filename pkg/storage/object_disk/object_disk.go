@@ -1103,13 +1103,13 @@ func GetFileSize(ctx context.Context, ch *clickhouse.ClickHouse, cfg *config.Con
 }
 */
 
-func CopyObject(ctx context.Context, diskName string, srcSize int64, srcBucket, srcKey, dstPath string) (int64, error) {
+func CopyObject(ctx context.Context, diskName string, srcSize int64, srcBucket, srcKey, dstPath string, srcSSEC storage.SSECustomer) (int64, error) {
 	connection, ok := DisksConnections.Load(diskName)
 	if !ok {
 		return 0, errors.WithStack(fmt.Errorf("can't find %s in object_disk.DiskConnections", diskName))
 	}
 	remoteStorage := connection.GetRemoteStorage()
-	return remoteStorage.CopyObject(ctx, srcSize, srcBucket, srcKey, path.Join(connection.GetRemoteObjectDiskPath(), dstPath))
+	return remoteStorage.CopyObject(ctx, srcSize, srcBucket, srcKey, path.Join(connection.GetRemoteObjectDiskPath(), dstPath), srcSSEC)
 }
 
 func CopyObjectStreaming(ctx context.Context, srcStorage storage.RemoteStorage, dstStorage storage.RemoteStorage, srcKey, dstKey string, limiter *bwlimit.Limiter) error {
