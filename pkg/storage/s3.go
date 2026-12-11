@@ -649,7 +649,11 @@ func (s *S3) deleteKey(ctx context.Context, key string) error {
 	if s.versioning {
 		identifiers, err := s.getObjectAllVersions(ctx, key)
 		if err != nil {
-			return errors.Wrapf(err, "deleteKey, obtaining object version bucket: %s key: %s", s.Config.Bucket, key)
+			if !isS3VersionListingUnavailable(err) {
+				return errors.Wrapf(err, "deleteKey, obtaining object version bucket: %s key: %s", s.Config.Bucket, key)
+			}
+			log.Warn().Msgf("S3 deleteKey: can't get versions for %s: %v, deleting without version, object versions will be left behind", key, err)
+			identifiers = []s3types.ObjectIdentifier{{Key: aws.String(key)}}
 		}
 		for _, id := range identifiers {
 			params.VersionId = id.VersionId
@@ -725,8 +729,14 @@ func (s *S3) deleteKeys(ctx context.Context, keys []string) error {
 			g.Go(func() error {
 				identifiers, err := s.getObjectAllVersions(ctx, key)
 				if err != nil {
-					// If we can't list versions, try deleting without version ID
-					log.Warn().Msgf("S3 deleteKeys: can't get versions for %s: %v, will try without version", key, err)
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return ctxErr
+					}
+					if !isS3VersionListingUnavailable(err) {
+						// a key-only delete would only add a delete marker and leave every version behind
+						return errors.Wrapf(err, "S3 deleteKeys: can't get versions for %s", key)
+					}
+					log.Warn().Msgf("S3 deleteKeys: can't get versions for %s: %v, deleting without version, object versions will be left behind", key, err)
 					mu.Lock()
 					objectsToDelete = append(objectsToDelete, s3types.ObjectIdentifier{
 						Key: aws.String(key),
@@ -935,6 +945,20 @@ func (s *S3) isVersioningEnabled(ctx context.Context) bool {
 		return false
 	}
 	return output.Status == s3types.BucketVersioningStatusEnabled
+}
+
+// isS3VersionListingUnavailable reports a missing s3:ListBucketVersions permission (403, also without body)
+// or an S3-compatible storage without ListObjectVersions (405, 501)
+func isS3VersionListingUnavailable(err error) bool {
+	var httpErr *smithyhttp.ResponseError
+	if !errors.As(err, &httpErr) {
+		return false
+	}
+	switch httpErr.HTTPStatusCode() {
+	case http.StatusForbidden, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return true
+	}
+	return false
 }
 
 // getObjectAllVersions returns ObjectIdentifier entries for every object version
