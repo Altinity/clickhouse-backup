@@ -536,6 +536,7 @@ custom:
   command_timeout: "4h"        # CUSTOM_COMMAND_TIMEOUT
 api:
   listen: "localhost:7171"     # API_LISTEN
+  metrics_listen: ""           # API_METRICS_LISTEN, when not empty and `enable_metrics: true`, `/metrics` is served only on this address by a separate server with `/metrics` and `/health` only, without basic authorization, TLS settings (`secure`, `certificate_file`, `private_key_file`, `ca_cert_file`) are the same as for `listen`, allows to keep `listen` on `127.0.0.1` and expose only `/metrics` for Prometheus
   enable_metrics: true         # API_ENABLE_METRICS
   enable_pprof: false          # API_ENABLE_PPROF
   username: ""                 # API_USERNAME, basic authorization for API endpoint, `/health`, `/metrics` and `/debug/pprof/*` don't require it

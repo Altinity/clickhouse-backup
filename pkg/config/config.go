@@ -476,6 +476,7 @@ type ClickHouseConfig struct {
 
 type APIConfig struct {
 	ListenAddr                            string   `yaml:"listen" envconfig:"API_LISTEN"`
+	MetricsListenAddr                     string   `yaml:"metrics_listen" envconfig:"API_METRICS_LISTEN"`
 	EnableMetrics                         bool     `yaml:"enable_metrics" envconfig:"API_ENABLE_METRICS"`
 	EnablePprof                           bool     `yaml:"enable_pprof" envconfig:"API_ENABLE_PPROF"`
 	Username                              string   `yaml:"username" envconfig:"API_USERNAME"`
