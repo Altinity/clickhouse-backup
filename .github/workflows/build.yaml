@@ -16,7 +16,7 @@ on:
 jobs:
   build:
     name: Build
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     strategy:
       matrix:
         golang-version:
@@ -93,7 +93,7 @@ jobs:
 
   gofmt:
     name: Gofmt
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout project
         uses: actions/checkout@v6
@@ -109,7 +109,7 @@ jobs:
   testflows:
     needs: build
     name: Testflows
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -220,7 +220,7 @@ jobs:
     needs:
       - build
     name: Testflows FIPS
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     strategy:
       matrix:
         golang-version:
@@ -315,7 +315,7 @@ jobs:
   test:
     needs: build
     name: Test
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -463,7 +463,7 @@ jobs:
       - testflows
       - testflows_fips
     name: coverage
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     steps:
         - name: Coveralls Finished
           uses: coverallsapp/github-action@v2
@@ -477,7 +477,7 @@ jobs:
       - testflows
       - testflows_fips
     name: Docker
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout project
         uses: actions/checkout@v6
