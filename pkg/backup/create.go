@@ -305,10 +305,11 @@ func (b *Backuper) createConfigsNamedCollectionsAndRBACIfNecessary(ctx context.C
 }
 
 func (b *Backuper) createBackupLocal(ctx context.Context, backupName, diffFromRemote, backupVersion, tablePattern string, partitions, skipProjections []string, p *createPrologueResult, backupRBACSize, backupConfigSize, backupNamedCollectionsSize uint64, startBackup time.Time, version int) error {
-	backupPath, err := b.createBackupDirs(backupName, p.disks)
+	backupPath, unlockBackupDir, err := b.createBackupDirs(backupName, p.disks)
 	if err != nil {
 		return err
 	}
+	defer unlockBackupDir()
 	isObjectDiskContainsTables := b.isObjectDiskContainsTables(p.tables, p.disks, p.doBackupData)
 	if err = b.validateObjectDiskConfigIfNecessary(isObjectDiskContainsTables); err != nil {
 		return err
@@ -380,28 +381,33 @@ func (b *Backuper) createBackupLocal(ctx context.Context, backupName, diffFromRe
 }
 
 // createBackupDirs creates `backup` dir on every disk and the backup dir on the default disk,
-// fails when the backup metadata.json already exists unless --resume is active
-func (b *Backuper) createBackupDirs(backupName string, disks []clickhouse.Disk) (string, error) {
+// fails when the backup metadata.json already exists unless --resume is active, the returned function releases
+// the backup directory lock which protects it from cleanPartialRequiredBackup of other processes until metadata.json is written
+func (b *Backuper) createBackupDirs(backupName string, disks []clickhouse.Disk) (string, func(), error) {
 	// Create backup dir on all clickhouse disks
 	for _, disk := range disks {
 		if err := filesystemhelper.Mkdir(path.Join(disk.Path, "backup"), b.ch, disks); err != nil {
-			return "", errors.Wrap(err, "filesystemhelper.Mkdir")
+			return "", nil, errors.Wrap(err, "filesystemhelper.Mkdir")
 		}
 	}
 	backupPath := path.Join(b.DefaultDataPath, "backup", backupName)
 	if _, err := os.Stat(path.Join(backupPath, "metadata.json")); err == nil || !os.IsNotExist(err) {
 		if !b.resume {
-			return "", errors.Errorf("'%s' medatata.json already exists", backupName)
+			return "", nil, errors.Errorf("'%s' medatata.json already exists", backupName)
 		}
 		log.Warn().Msgf("'%s' medatata.json already exists, will overwrite and resume object disk data upload", backupName)
 	}
 	if _, err := os.Stat(backupPath); os.IsNotExist(err) {
 		if err = filesystemhelper.Mkdir(backupPath, b.ch, disks); err != nil {
 			log.Error().Msgf("can't create directory %s: %v", backupPath, err)
-			return "", errors.Wrap(err, "filesystemhelper.Mkdir backupPath")
+			return "", nil, errors.Wrap(err, "filesystemhelper.Mkdir backupPath")
 		}
 	}
-	return backupPath, nil
+	unlockBackupDir, err := lockBackupDir(b.DefaultDataPath, backupName)
+	if err != nil {
+		return "", nil, errors.Wrap(err, "lockBackupDir")
+	}
+	return backupPath, unlockBackupDir, nil
 }
 
 // isObjectDiskContainsTables reports whether any table to back up has data on an object, encrypted object or plain disk,

@@ -360,3 +360,97 @@ func TestGroupMutationsByTableDottedNames(t *testing.T) {
 func TestGroupMutationsByTableEmpty(t *testing.T) {
 	assert.Empty(t, groupMutationsByTable(nil))
 }
+
+// https://github.com/Altinity/clickhouse-backup/issues/1689
+func TestDropOrDetachQuery(t *testing.T) {
+	table := Table{Database: "db", Name: "t"}
+	createTable := "CREATE TABLE db.t (id UInt64) ENGINE = MergeTree ORDER BY id"
+	testCases := []struct {
+		Name               string
+		Query              string
+		OnCluster          string
+		IgnoreDependencies bool
+		Version            int
+		UseDetach          bool
+		DatabaseEngine     string
+		LiftSizeLimit      bool
+		ExpectedQuery      string
+	}{
+		{
+			Name:               "limit not lifted, ON CLUSTER with check_table_dependencies",
+			Query:              createTable,
+			OnCluster:          "c",
+			IgnoreDependencies: true,
+			Version:            22008021,
+			DatabaseEngine:     "Atomic",
+			ExpectedQuery:      "DROP TABLE IF EXISTS `db`.`t` ON CLUSTER 'c'  NO DELAY SETTINGS check_table_dependencies=0",
+		},
+		{
+			Name:           "limit not lifted, without cluster",
+			Query:          createTable,
+			Version:        23011005,
+			DatabaseEngine: "Ordinary",
+			ExpectedQuery:  "DROP TABLE IF EXISTS `db`.`t`",
+		},
+		{
+			Name:           "limit lifted on every host of the cluster",
+			Query:          createTable,
+			OnCluster:      "c",
+			Version:        23012000,
+			DatabaseEngine: "Atomic",
+			LiftSizeLimit:  true,
+			ExpectedQuery:  "DROP TABLE IF EXISTS `db`.`t` ON CLUSTER 'c'  NO DELAY SETTINGS max_table_size_to_drop=0",
+		},
+		{
+			Name:               "limit lifted in the same SETTINGS clause as check_table_dependencies",
+			Query:              createTable,
+			OnCluster:          "c",
+			IgnoreDependencies: true,
+			Version:            24008014,
+			DatabaseEngine:     "Atomic",
+			LiftSizeLimit:      true,
+			ExpectedQuery:      "DROP TABLE IF EXISTS `db`.`t` ON CLUSTER 'c'  NO DELAY SETTINGS check_table_dependencies=0, max_table_size_to_drop=0",
+		},
+		{
+			Name:           "limit lifted without cluster",
+			Query:          createTable,
+			Version:        24008014,
+			DatabaseEngine: "Ordinary",
+			LiftSizeLimit:  true,
+			ExpectedQuery:  "DROP TABLE IF EXISTS `db`.`t` SETTINGS max_table_size_to_drop=0",
+		},
+		{
+			Name:               "DETACH",
+			Query:              createTable,
+			OnCluster:          "c",
+			IgnoreDependencies: true,
+			Version:            26008058,
+			UseDetach:          true,
+			DatabaseEngine:     "Atomic",
+			ExpectedQuery:      "DETACH TABLE IF EXISTS `db`.`t` ON CLUSTER 'c'  NO DELAY SETTINGS check_table_dependencies=0",
+		},
+		{
+			Name:           "DROP DICTIONARY",
+			Query:          "CREATE DICTIONARY db.t (id UInt64) PRIMARY KEY id SOURCE(NULL()) LAYOUT(FLAT()) LIFETIME(0)",
+			OnCluster:      "c",
+			Version:        26008058,
+			DatabaseEngine: "Atomic",
+			LiftSizeLimit:  true,
+			ExpectedQuery:  "DROP DICTIONARY IF EXISTS `db`.`t` ON CLUSTER 'c'  NO DELAY SETTINGS max_table_size_to_drop=0",
+		},
+		{
+			Name:           "Replicated database drops without ON CLUSTER",
+			Query:          createTable,
+			OnCluster:      "c",
+			Version:        26008058,
+			DatabaseEngine: "Replicated('/clickhouse/db', '{shard}', '{replica}')",
+			LiftSizeLimit:  true,
+			ExpectedQuery:  "DROP TABLE IF EXISTS `db`.`t` NO DELAY SETTINGS max_table_size_to_drop=0",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.Name, func(t *testing.T) {
+			assert.Equal(t, tc.ExpectedQuery, dropOrDetachQuery(table, tc.Query, tc.OnCluster, tc.IgnoreDependencies, tc.Version, tc.UseDetach, tc.DatabaseEngine, tc.LiftSizeLimit))
+		})
+	}
+}

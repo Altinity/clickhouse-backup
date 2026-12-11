@@ -658,6 +658,29 @@ func (b *Backuper) executeShellCommandWithTimeout(ctx context.Context, cmd strin
 
 var CreateDatabaseRE = regexp.MustCompile(`(?m)^CREATE DATABASE (\s*)(\S+)(\s*)(.*)`)
 
+func dropDatabaseQuery(targetDB, onCluster string, ignoreDependencies bool, version int, liftSizeLimit bool) string {
+	if onCluster != "" {
+		onCluster = fmt.Sprintf(" ON CLUSTER '%s'", onCluster)
+	}
+	// https://github.com/Altinity/clickhouse-backup/issues/651
+	var settings []string
+	if ignoreDependencies && version >= 21012000 {
+		settings = append(settings, "check_table_dependencies=0")
+	}
+	if liftSizeLimit {
+		settings = append(settings, "max_table_size_to_drop=0")
+	}
+	settingsSQL := ""
+	if len(settings) > 0 {
+		settingsSQL = "SETTINGS " + strings.Join(settings, ", ")
+	}
+	syncSQL := ""
+	if version > 20011000 {
+		syncSQL = "SYNC"
+	}
+	return fmt.Sprintf("DROP DATABASE IF EXISTS `%s` %s %s %s", targetDB, onCluster, syncSQL, settingsSQL)
+}
+
 func (b *Backuper) restoreEmptyDatabase(ctx context.Context, targetDB, tablePattern string, database metadata.DatabasesMeta, dropTable, schemaOnly, ignoreDependencies bool, version int) error {
 	// https://github.com/Altinity/clickhouse-backup/issues/583
 	// https://github.com/Altinity/clickhouse-backup/issues/663
@@ -675,28 +698,9 @@ func (b *Backuper) restoreEmptyDatabase(ctx context.Context, targetDB, tablePatt
 	// recovers from database DDL log concurrently with following DROP/CREATE TABLE, tables are dropped later in dropExistsTables
 	// and these DROP TABLE are replicated, https://github.com/Altinity/clickhouse-backup/issues/1611
 	if schemaOnly && dropTable && (b.cfg.General.RestoreSchemaOnCluster != "" || !strings.HasPrefix(database.Engine, "Replicated")) {
-		onCluster := ""
-		if b.cfg.General.RestoreSchemaOnCluster != "" {
-			onCluster = fmt.Sprintf(" ON CLUSTER '%s'", b.cfg.General.RestoreSchemaOnCluster)
-		}
-		// https://github.com/Altinity/clickhouse-backup/issues/651
-		settings := ""
-		if ignoreDependencies {
-			if version >= 21012000 {
-				settings = "SETTINGS check_table_dependencies=0"
-			}
-		}
-		syncSQL := ""
-		if version > 20011000 {
-			syncSQL = "SYNC"
-		}
-		var f *os.File
-		var createErr error
-		if f, createErr = os.Create(path.Join(b.DefaultDataPath, "/flags/force_drop_table")); createErr != nil {
-			return errors.Wrap(createErr, "create force_drop_table flag")
-		}
-		_ = f.Close()
-		if err := b.ch.QueryContext(ctx, fmt.Sprintf("DROP DATABASE IF EXISTS `%s` %s %s %s", targetDB, onCluster, syncSQL, settings)); err != nil {
+		if err := b.ch.DropWithoutSizeLimit(ctx, version, b.DefaultDataPath, func(liftSizeLimit bool) string {
+			return dropDatabaseQuery(targetDB, b.cfg.General.RestoreSchemaOnCluster, ignoreDependencies, version, liftSizeLimit)
+		}); err != nil {
 			return errors.Wrap(err, "drop database")
 		}
 
@@ -2963,6 +2967,12 @@ func (b *Backuper) readLocalTableMetadata(backupName, database, table string) (*
 }
 
 func (b *Backuper) downloadRequiredPartForRestore(ctx context.Context, requiredBackup metadata.BackupMetadata, requiredTable metadata.TableMetadata, backupTable metadata.TableMetadata, remoteDisk string, part metadata.Part, activeDisk, dstPath, dbAndTableDir string, diskMap map[string]string) error {
+	// the part is downloaded into the required backup directory and hardlinked from it, https://github.com/Altinity/clickhouse-backup/issues/1634
+	unlockBackupDir, err := lockBackupDir(b.DefaultDataPath, requiredBackup.BackupName)
+	if err != nil {
+		return errors.Wrap(err, "lockBackupDir")
+	}
+	defer unlockBackupDir()
 	requiredFiles, err, found := b.findRestoreRequiredPartRemote(ctx, requiredBackup, backupTable, activeDisk, remoteDisk, part, diskMap)
 	if !found {
 		requiredFiles, err, found = b.findRestoreRequiredPartRemote(ctx, requiredBackup, backupTable, activeDisk, activeDisk, part, diskMap)
