@@ -49,6 +49,7 @@ type APIServer struct {
 	config                  *config.Config
 	configMutex             sync.RWMutex
 	server                  *http.Server
+	metricsServer           *http.Server
 	restart                 chan struct{}
 	stop                    chan struct{}
 	metrics                 *metrics.APIMetrics
@@ -174,6 +175,9 @@ func (api *APIServer) Stop() error {
 	for _, cmd := range status.Current.CancelAll("canceled during server stop") {
 		pidlock.RemovePidFileForCommand(cmd)
 	}
+	if api.metricsServer != nil {
+		_ = api.metricsServer.Close()
+	}
 	return api.server.Close()
 }
 
@@ -193,11 +197,24 @@ func (api *APIServer) Restart() error {
 	if api.server != nil {
 		_ = api.server.Close()
 	}
-	server := api.registerHTTPHandlers()
-	api.server = server
+	if api.metricsServer != nil {
+		_ = api.metricsServer.Close()
+	}
+	api.server = api.registerHTTPHandlers()
+	api.metricsServer = api.registerMetricsHTTPHandlers()
+	api.serve(api.server)
+	if api.metricsServer != nil {
+		log.Info().Msgf("Starting metrics server on %s", api.metricsServer.Addr)
+		api.serve(api.metricsServer)
+	}
+	return nil
+}
+
+// serve - run ListenAndServe or ListenAndServeTLS for srv in background, depends on api.secure
+func (api *APIServer) serve(srv *http.Server) {
 	if api.GetConfig().API.Secure {
 		go func() {
-			err = api.server.ListenAndServeTLS(api.GetConfig().API.CertificateFile, api.GetConfig().API.PrivateKeyFile)
+			err := srv.ListenAndServeTLS(api.GetConfig().API.CertificateFile, api.GetConfig().API.PrivateKeyFile)
 			if err != nil {
 				if errors.Is(err, http.ErrServerClosed) {
 					log.Warn().Msgf("ListenAndServeTLS get signal: %s", err.Error())
@@ -206,11 +223,11 @@ func (api *APIServer) Restart() error {
 				}
 			}
 		}()
-		return nil
+		return
 	}
 
 	go func() {
-		if err = api.server.ListenAndServe(); err != nil {
+		if err := srv.ListenAndServe(); err != nil {
 			if errors.Is(err, http.ErrServerClosed) {
 				log.Warn().Msgf("ListenAndServe get signal: %s", err.Error())
 			} else {
@@ -218,7 +235,6 @@ func (api *APIServer) Restart() error {
 			}
 		}
 	}()
-	return nil
 }
 
 // registerHTTPHandlers - resister API routes
@@ -274,11 +290,37 @@ func (api *APIServer) registerHTTPHandlers() *http.Server {
 	}
 
 	api.routes = routes
-	api.registerMetricsHandlers(r, api.GetConfig().API.EnableMetrics, api.GetConfig().API.EnablePprof)
+	// when api.metrics_listen is set, /metrics is served only by the separate metrics server
+	api.registerMetricsHandlers(r, api.GetConfig().API.EnableMetrics && api.GetConfig().API.MetricsListenAddr == "", api.GetConfig().API.EnablePprof)
 	srv := &http.Server{
 		Addr:    api.GetConfig().API.ListenAddr,
 		Handler: r,
 	}
+	api.setTLSClientCA(srv)
+	return srv
+}
+
+// registerMetricsHTTPHandlers - separate server for api.metrics_listen, serves only /metrics and /health, without basic auth, TLS the same as api.listen
+// returns nil when api.metrics_listen is empty or metrics disabled, https://github.com/Altinity/clickhouse-backup/issues/1680
+func (api *APIServer) registerMetricsHTTPHandlers() *http.Server {
+	if api.GetConfig().API.MetricsListenAddr == "" || !api.GetConfig().API.EnableMetrics {
+		return nil
+	}
+	r := mux.NewRouter()
+	r.NotFoundHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		api.writeError(w, http.StatusNotFound, r.URL.Path, errors.Errorf("%s %s 404 Not Found", r.Method, r.URL.Path))
+	})
+	api.registerMetricsHandlers(r, true, false)
+	srv := &http.Server{
+		Addr:    api.GetConfig().API.MetricsListenAddr,
+		Handler: r,
+	}
+	api.setTLSClientCA(srv)
+	return srv
+}
+
+// setTLSClientCA - require client certificates signed by api.ca_cert_file
+func (api *APIServer) setTLSClientCA(srv *http.Server) {
 	if api.GetConfig().API.CACertFile != "" {
 		caCert, err := os.ReadFile(api.GetConfig().API.CACertFile)
 		if err != nil {
@@ -291,8 +333,6 @@ func (api *APIServer) registerHTTPHandlers() *http.Server {
 			ClientAuth: tls.RequireAndVerifyClientCert,
 		}
 	}
-
-	return srv
 }
 
 func (api *APIServer) basicAuthMiddleware(next http.Handler) http.Handler {
