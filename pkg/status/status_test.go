@@ -7,6 +7,8 @@ import (
 
 	stderrors "errors"
 
+	"github.com/Altinity/clickhouse-backup/v2/pkg/common"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -209,4 +211,29 @@ func TestTrimKeepsCanceledRowUntilGoroutineReturns(t *testing.T) {
 	_, stillThere := s.byId[canceledId]
 	s.RUnlock()
 	r.False(stillThere, "canceled row must be trimmed after its goroutine returned")
+}
+
+// TestStartFinishInUTC verifies that Start and Finish are written in UTC whatever
+// the process time zone is, system.backup_actions declares them DateTime('UTC'),
+// https://github.com/Altinity/clickhouse-backup/issues/1687
+func TestStartFinishInUTC(t *testing.T) {
+	r := require.New(t)
+	savedLocal := time.Local
+	defer func() { time.Local = savedLocal }()
+	time.Local = time.FixedZone("UTC+5", 5*60*60)
+
+	s := &AsyncStatus{}
+	before := time.Now().UTC().Truncate(time.Second)
+	commandId, _ := s.Start("upload utc_backup")
+	s.Stop(commandId, nil)
+	after := time.Now().UTC()
+
+	rows := s.GetStatus(true, "", 0)
+	r.Len(rows, 1)
+	for _, value := range []string{rows[0].Start, rows[0].Finish} {
+		parsed, err := time.ParseInLocation(common.TimeFormat, value, time.UTC)
+		r.NoError(err)
+		r.False(parsed.Before(before), "%s is before %s, not written in UTC", value, before)
+		r.False(parsed.After(after), "%s is after %s, not written in UTC", value, after)
+	}
 }
