@@ -24,7 +24,7 @@ func TestDownloadConcurrentSharedRequiredBackup(t *testing.T) {
 	incrA := dbName + "_incr_a"
 	incrB := dbName + "_incr_b"
 	backups := []string{fullBackup, incrA, incrB}
-	fullLockFile := "/var/lib/clickhouse/backup/" + fullBackup + "/backup.lock"
+	fullLockFile := "/var/lib/clickhouse/backup/." + fullBackup + ".lock"
 	holderPidFile := "/tmp/" + fullBackup + ".holder.pid"
 	backupCmd := func(args string) string {
 		return fmt.Sprintf("clickhouse-backup -c /etc/clickhouse-backup/%s %s 2>&1", configFile, args)
@@ -56,7 +56,7 @@ func TestDownloadConcurrentSharedRequiredBackup(t *testing.T) {
 	deleteLocal(childrenFirst(backups)...)
 
 	// emulate a running `download incr_b`: another process holds the shared lock of the full backup staging directory
-	env.DockerExecNoError(r, "clickhouse-backup", "bash", "-ce", "mkdir -p /var/lib/clickhouse/backup/"+fullBackup)
+	env.DockerExecNoError(r, "clickhouse-backup", "bash", "-ce", "mkdir -p /var/lib/clickhouse/backup")
 	env.DockerExecBackgroundNoError(r, "clickhouse-backup", "bash", "-c", "exec 9>>"+fullLockFile+" && flock -s 9 && echo $$ > "+holderPidFile+" && exec sleep 600")
 	env.DockerExecNoError(r, "clickhouse-backup", "bash", "-ce", "for i in $(seq 1 100); do [ -s "+holderPidFile+" ] && exit 0; sleep 0.1; done; exit 1")
 

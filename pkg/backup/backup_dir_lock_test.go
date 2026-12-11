@@ -134,10 +134,14 @@ func TestLockBackupDir(t *testing.T) {
 		require.NoFileExists(t, lockPath)
 	})
 
-	t.Run("writer waiting for removed directory gets lock on recreated one", func(t *testing.T) {
+	t.Run("writer started while the directory is removed waits and gets a new lock file after", func(t *testing.T) {
+		backupDir := path.Join(root, "backup", "full")
+		require.NoError(t, os.MkdirAll(path.Join(backupDir, "shadow"), 0750))
 		lockFile, err := tryLockBackupDirExclusive(root, "full")
 		require.NoError(t, err)
 		require.NotNil(t, lockFile)
+		// removing the directory must not remove the lock which protects it
+		require.NoError(t, os.RemoveAll(backupDir))
 		locked := make(chan func())
 		go func() {
 			unlock, lockErr := lockBackupDir(root, "full")
@@ -149,10 +153,9 @@ func TestLockBackupDir(t *testing.T) {
 		}()
 		select {
 		case <-locked:
-			t.Fatal("shared lock shall wait for exclusive one")
+			t.Fatal("shared lock shall wait until the directory removal is finished")
 		case <-time.After(200 * time.Millisecond):
 		}
-		require.NoError(t, os.RemoveAll(path.Dir(lockPath)))
 		closeBackupDirLock(lockFile, lockPath)
 		unlock, ok := <-locked
 		require.True(t, ok)

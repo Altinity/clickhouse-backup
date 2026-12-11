@@ -10,12 +10,6 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-// backupDirLockFileName - lock file inside <default_data_path>/backup/<backup_name>/, every process which writes into a local
-// backup directory without metadata.json holds a shared flock on it, cleanPartialRequiredBackup removes such a directory
-// only under an exclusive flock. flock works across containers sharing the volume and the kernel releases it when
-// the process dies, see https://github.com/Altinity/clickhouse-backup/issues/1634
-const backupDirLockFileName = "backup.lock"
-
 type backupDirLock struct {
 	file *os.File
 	refs int
@@ -27,8 +21,13 @@ var (
 	backupDirLocks      = map[string]*backupDirLock{}
 )
 
+// backupDirLockPath - <default_data_path>/backup/.<backup_name>.lock - every process which writes into a local backup directory without
+// metadata.json holds a shared flock on it, cleanPartialRequiredBackup removes such a directory only under an exclusive flock.
+// The file lives next to the directory, so removing the directory never removes the lock which protects it, GetLocalBackups
+// lists directories only. flock works across containers sharing the volume and the kernel releases it when the process dies,
+// see https://github.com/Altinity/clickhouse-backup/issues/1634
 func backupDirLockPath(defaultDataPath, backupName string) string {
-	return path.Join(defaultDataPath, "backup", backupName, backupDirLockFileName)
+	return path.Join(defaultDataPath, "backup", "."+backupName+".lock")
 }
 
 // lockBackupDir takes a shared lock of the local backup directory, the returned function releases it
@@ -66,7 +65,7 @@ func tryLockBackupDirExclusive(defaultDataPath, backupName string) (*os.File, er
 }
 
 // openBackupDirLock creates the lock file and flocks it, retries when the file was unlinked by closeBackupDirLock
-// or the directory was removed by cleanPartialRequiredBackup while waiting for the lock
+// while waiting for the lock
 func openBackupDirLock(lockPath string, how int) (*os.File, error) {
 	for {
 		if err := os.MkdirAll(path.Dir(lockPath), 0750); err != nil {
