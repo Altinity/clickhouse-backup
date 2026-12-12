@@ -210,3 +210,16 @@ func TestTrimKeepsCanceledRowUntilGoroutineReturns(t *testing.T) {
 	s.RUnlock()
 	r.False(stillThere, "canceled row must be trimmed after its goroutine returned")
 }
+
+// SetError keeps a successful row successful, `tables` reports its warnings this way, issue 1688
+func TestSetErrorKeepsSuccessStatus(t *testing.T) {
+	r := require.New(t)
+	s := &AsyncStatus{}
+	commandId, _ := s.Start("tables --remote-backup=b")
+	s.SetError(commandId, "db.t: can't read remote table metadata")
+	s.Stop(commandId, nil)
+	rows := s.GetStatus(false, "tables", 0)
+	r.Len(rows, 1)
+	r.Equal(SuccessStatus, rows[0].Status)
+	r.Equal("db.t: can't read remote table metadata", rows[0].Error)
+}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -571,9 +572,13 @@ func (b *Backuper) GetTables(ctx context.Context, tablePattern string) ([]clickh
 
 // TableRow is the output projection used by the `tables` command for non-text formats.
 // Disks is exposed as a structured list in JSON/YAML and as a comma-joined string in CSV/TSV.
+// Sharded is set only for Replicated* tables of a backup: false when the zookeeper path resolves to one value on every shard
+// of skip_check_non_sharded_replicated_tables_cluster, see https://github.com/Altinity/clickhouse-backup/issues/1688
 type TableRow struct {
 	Database   string         `json:"database" yaml:"database" csv:"database"`
 	Table      string         `json:"table" yaml:"table" csv:"table"`
+	Engine     string         `json:"engine" yaml:"engine" csv:"engine"`
+	Sharded    *bool          `json:"sharded,omitempty" yaml:"sharded,omitempty" csv:"sharded"`
 	TotalBytes uint64         `json:"total_bytes" yaml:"total_bytes" csv:"total_bytes"`
 	Size       string         `json:"size" yaml:"size" csv:"size"`
 	Parts      int            `json:"parts" yaml:"parts" csv:"parts"`
@@ -646,8 +651,11 @@ type tableSection struct {
 //
 // Against `--local-backup`/`--remote-backup`, partition_id is derived from each part's name
 // (the `_`-delimited prefix, same convention as filesystemhelper.IsPartInPartition).
-func (b *Backuper) PrintTables(printAll bool, tablePattern, remoteBackup, localBackup, format string, listParts, listPartitions bool) error {
-	ctx, cancel, _ := status.Current.GetContextWithCancel(status.NotFromAPI)
+//
+// Started from the API (`commandId` != status.NotFromAPI), `tables` doesn't print anything, it stores the `--format=json`
+// output in the result of its status row, visible in system.backup_actions, https://github.com/Altinity/clickhouse-backup/issues/1688
+func (b *Backuper) PrintTables(printAll bool, tablePattern, remoteBackup, localBackup, format string, listParts, listPartitions bool, commandId int) error {
+	ctx, cancel, _ := status.Current.GetContextWithCancel(commandId)
 	defer cancel()
 	if err := b.ch.Connect(); err != nil {
 		return errors.Wrap(err, "can't connect to clickhouse")
@@ -661,6 +669,9 @@ func (b *Backuper) PrintTables(printAll bool, tablePattern, remoteBackup, localB
 		}
 		if !printAll {
 			rows = filterSkippedRows(rows)
+		}
+		if commandId != status.NotFromAPI {
+			return setTablesResult(commandId, rows)
 		}
 		return printLiveTableRows(rows, format)
 	}
@@ -696,7 +707,29 @@ func (b *Backuper) PrintTables(printAll bool, tablePattern, remoteBackup, localB
 			Rows:         rows,
 		})
 	}
+	if commandId != status.NotFromAPI {
+		for i := range sections {
+			sortTableRows(sections[i].Rows)
+		}
+		// warnings don't fail `tables`, a partially downloaded backup is still listed, the client reads them from the error column
+		status.Current.SetError(commandId, strings.Join(b.tablesWarnings, "\n"))
+		results := buildInfoResults(sections)
+		if len(results) == 1 {
+			return setTablesResult(commandId, results[0])
+		}
+		return setTablesResult(commandId, results)
+	}
 	return printBackupSections(sections, format)
+}
+
+// setTablesResult stores the JSON of `tables` in the result of its status row
+func setTablesResult(commandId int, result interface{}) error {
+	data, err := json.Marshal(result)
+	if err != nil {
+		return errors.Wrap(err, "setTablesResult json.Marshal")
+	}
+	status.Current.SetResult(commandId, string(data))
+	return nil
 }
 
 // GetTableRowsForLocalBackup returns per-table rows (db, table, size, parts, disks, skip)
@@ -787,6 +820,7 @@ func (b *Backuper) collectTablesFromLive(ctx context.Context, tablePattern strin
 		row := TableRow{
 			Database:   table.Database,
 			Table:      table.Name,
+			Engine:     table.Engine,
 			TotalBytes: table.TotalBytes,
 			Size:       utils.FormatBytes(table.TotalBytes),
 			Disks:      tableDisks,
@@ -882,9 +916,10 @@ func (b *Backuper) collectTablesFromLocalBackup(ctx context.Context, backupName,
 	}
 	filtered := filterBackupTablesByPattern(localBackup.Tables, tablePattern)
 	if len(filtered) == 0 && tablePattern != "" {
-		log.Warn().Msgf("no tables matching pattern '%s' found in local backup '%s'", tablePattern, backupName)
+		b.tablesWarning(fmt.Sprintf("no tables matching pattern '%s' found in local backup '%s'", tablePattern, backupName))
 	}
 	rows := make([]TableRow, 0, len(filtered))
+	tables := make(ListOfTables, 0, len(filtered))
 	metadataPath := path.Join(b.DefaultDataPath, "backup", backupName, "metadata")
 	for _, t := range filtered {
 		select {
@@ -892,15 +927,17 @@ func (b *Backuper) collectTablesFromLocalBackup(ctx context.Context, backupName,
 			return nil, ctx.Err()
 		default:
 		}
-		tableName := fmt.Sprintf("%s.%s", t.Database, t.Table)
 		tmFile := path.Join(metadataPath, common.TablePathEncode(t.Database), fmt.Sprintf("%s.json", common.TablePathEncode(t.Table)))
 		var tm metadata.TableMetadata
 		if _, err := tm.Load(tmFile); err != nil {
-			log.Warn().Str("table", tableName).Err(err).Msg("can't load table metadata, skipping size/parts")
-			rows = append(rows, TableRow{Database: t.Database, Table: t.Table, Disks: []string{}, Skip: b.shouldSkipByTableName(tableName) || IsInformationSchema(t.Database)})
+			rows = append(rows, b.tableRowWithoutMetadata(t, "can't load table metadata, skipping size/parts", err))
 			continue
 		}
 		rows = append(rows, b.tableRowFromMetadata(t, &tm, listParts, listPartitions))
+		tables = append(tables, &tm)
+	}
+	if err := b.setReplicatedRowsSharded(ctx, rows, tables); err != nil {
+		return nil, errors.Wrap(err, "collectTablesFromLocalBackup")
 	}
 	return rows, nil
 }
@@ -947,21 +984,20 @@ func (b *Backuper) collectTablesFromRemoteBackup(ctx context.Context, backupName
 
 	filtered := filterBackupTablesByPattern(remoteBackupMeta.Tables, tablePattern)
 	if len(filtered) == 0 && tablePattern != "" {
-		log.Warn().Msgf("no tables matching pattern '%s' found in remote backup '%s'", tablePattern, backupName)
+		b.tablesWarning(fmt.Sprintf("no tables matching pattern '%s' found in remote backup '%s'", tablePattern, backupName))
 	}
 	rows := make([]TableRow, 0, len(filtered))
+	tables := make(ListOfTables, 0, len(filtered))
 	for _, t := range filtered {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		default:
 		}
-		tableName := fmt.Sprintf("%s.%s", t.Database, t.Table)
 		tmPath := path.Join(backupName, "metadata", common.TablePathEncode(t.Database), fmt.Sprintf("%s.json", common.TablePathEncode(t.Table)))
 		tmReader, err := b.dst.GetFileReader(ctx, tmPath)
 		if err != nil {
-			log.Warn().Str("table", tableName).Err(err).Msg("can't read remote table metadata, skipping size/parts")
-			rows = append(rows, TableRow{Database: t.Database, Table: t.Table, Disks: []string{}, Skip: b.shouldSkipByTableName(tableName) || IsInformationSchema(t.Database)})
+			rows = append(rows, b.tableRowWithoutMetadata(t, "can't read remote table metadata, skipping size/parts", err))
 			continue
 		}
 		data, readErr := io.ReadAll(tmReader)
@@ -973,13 +1009,30 @@ func (b *Backuper) collectTablesFromRemoteBackup(ctx context.Context, backupName
 		}
 		var tm metadata.TableMetadata
 		if jsonErr := json.Unmarshal(data, &tm); jsonErr != nil {
-			log.Warn().Str("table", tableName).Err(jsonErr).Msg("can't unmarshal remote table metadata, skipping size/parts")
-			rows = append(rows, TableRow{Database: t.Database, Table: t.Table, Disks: []string{}, Skip: b.shouldSkipByTableName(tableName) || IsInformationSchema(t.Database)})
+			rows = append(rows, b.tableRowWithoutMetadata(t, "can't unmarshal remote table metadata, skipping size/parts", jsonErr))
 			continue
 		}
 		rows = append(rows, b.tableRowFromMetadata(t, &tm, listParts, listPartitions))
+		tables = append(tables, &tm)
+	}
+	if err := b.setReplicatedRowsSharded(ctx, rows, tables); err != nil {
+		return nil, errors.Wrap(err, "collectTablesFromRemoteBackup")
 	}
 	return rows, nil
+}
+
+// tablesWarning logs a warning of `tables` and keeps it for the error column of the status row
+func (b *Backuper) tablesWarning(msg string) {
+	log.Warn().Msg(msg)
+	b.tablesWarnings = append(b.tablesWarnings, msg)
+}
+
+// tableRowWithoutMetadata is the row of a backup table whose metadata can't be read, e.g. a partially downloaded backup,
+// the table is still listed, without size, parts and engine
+func (b *Backuper) tableRowWithoutMetadata(t metadata.TableTitle, msg string, err error) TableRow {
+	tableName := fmt.Sprintf("%s.%s", t.Database, t.Table)
+	b.tablesWarning(fmt.Sprintf("%s: %s: %v", tableName, msg, err))
+	return TableRow{Database: t.Database, Table: t.Table, Engine: "unknown", Disks: []string{}, Skip: b.shouldSkipByTableName(tableName) || IsInformationSchema(t.Database)}
 }
 
 // tableRowFromMetadata builds a TableRow from a backup's TableMetadata. listParts/listPartitions
@@ -1001,6 +1054,7 @@ func (b *Backuper) tableRowFromMetadata(t metadata.TableTitle, tm *metadata.Tabl
 	row := TableRow{
 		Database:   t.Database,
 		Table:      t.Table,
+		Engine:     tableEngineFromQuery(tm.Query),
 		TotalBytes: tm.TotalBytes,
 		Size:       utils.FormatBytes(tm.TotalBytes),
 		Parts:      partCount,
@@ -1015,6 +1069,32 @@ func (b *Backuper) tableRowFromMetadata(t metadata.TableTitle, tm *metadata.Tabl
 		row.Partitions = partitionsFromMetadata(tm)
 	}
 	return row
+}
+
+// createViewKindRE matches the CREATE/ATTACH statement of objects without `ENGINE =` clause of their own,
+// a materialized view may have `ENGINE =` of its inner table, so the object kind is checked first
+var createViewKindRE = regexp.MustCompile(`(?is)^\s*(?:CREATE|ATTACH)\s+(?:OR\s+REPLACE\s+)?(?:TEMPORARY\s+)?(MATERIALIZED\s+VIEW|LIVE\s+VIEW|WINDOW\s+VIEW|VIEW|DICTIONARY)\b`)
+
+var tableEngineRE = regexp.MustCompile(`(?i)\bENGINE\s*=\s*(\w+)`)
+
+var createViewKindEngines = map[string]string{
+	"MATERIALIZED VIEW": "MaterializedView",
+	"LIVE VIEW":         "LiveView",
+	"WINDOW VIEW":       "WindowView",
+	"VIEW":              "View",
+	"DICTIONARY":        "Dictionary",
+}
+
+// tableEngineFromQuery returns the engine name of a backup table from its CREATE query, the same value as system.tables.engine,
+// "unknown" when the query has no engine, e.g. `CREATE TABLE t AS other_table`
+func tableEngineFromQuery(query string) string {
+	if m := createViewKindRE.FindStringSubmatch(query); m != nil {
+		return createViewKindEngines[strings.ToUpper(strings.Join(strings.Fields(m[1]), " "))]
+	}
+	if m := tableEngineRE.FindStringSubmatch(query); m != nil {
+		return m[1]
+	}
+	return "unknown"
 }
 
 // partsListFromMetadata lists every part stored in a backup's TableMetadata, deriving each
@@ -1090,6 +1170,25 @@ func sortTableRows(rows []TableRow) {
 	})
 }
 
+// textFlags renders the FLAGS column of the text format: skip or the backup type, and sharded/non-sharded
+// of Replicated* tables of a backup, https://github.com/Altinity/clickhouse-backup/issues/1688
+func textFlags(r TableRow) string {
+	var flags []string
+	if r.Skip {
+		flags = append(flags, "skip")
+	} else if r.BackupType != "" {
+		flags = append(flags, r.BackupType)
+	}
+	if r.Sharded != nil {
+		if *r.Sharded {
+			flags = append(flags, "sharded")
+		} else {
+			flags = append(flags, "non-sharded")
+		}
+	}
+	return strings.Join(flags, ",")
+}
+
 // printLiveTableRows renders rows from the live ClickHouse server (no backup header / TOTAL).
 func printLiveTableRows(rows []TableRow, format string) error {
 	switch format {
@@ -1130,11 +1229,7 @@ func printLiveTableRows(rows []TableRow, format string) error {
 	case "text", "":
 		w, flush := newStdoutTabWriter(2)
 		for _, r := range rows {
-			marker := r.BackupType
-			if r.Skip {
-				marker = "skip"
-			}
-			if _, err := fmt.Fprintf(w, "%s.%s\t%s\t%d\t%s\t%s\n", r.Database, r.Table, r.Size, r.Parts, r.DisksStr, marker); err != nil {
+			if _, err := fmt.Fprintf(w, "%s.%s\t%s\t%s\t%d\t%s\t%s\n", r.Database, r.Table, r.Engine, r.Size, r.Parts, r.DisksStr, textFlags(r)); err != nil {
 				log.Error().Msgf("printLiveTableRows Fprintf error: %v", err)
 			}
 			for _, p := range r.Partitions {
@@ -1278,29 +1373,25 @@ func renderTextSection(s tableSection) error {
 		}
 		return flush()
 	}
-	if _, err := fmt.Fprintln(w, "TABLE\tSIZE\tPARTS\tDISKS\tFLAGS"); err != nil {
+	if _, err := fmt.Fprintln(w, "TABLE\tENGINE\tSIZE\tPARTS\tDISKS\tFLAGS"); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintln(w, "-----\t----\t-----\t-----\t-----"); err != nil {
+	if _, err := fmt.Fprintln(w, "-----\t------\t----\t-----\t-----\t-----"); err != nil {
 		return err
 	}
 	var totalBytes uint64
 	var totalParts int
 	for _, r := range s.Rows {
-		marker := r.BackupType
-		if r.Skip {
-			marker = "skip"
-		}
-		if _, err := fmt.Fprintf(w, "%s.%s\t%s\t%d\t%s\t%s\n", r.Database, r.Table, r.Size, r.Parts, r.DisksStr, marker); err != nil {
+		if _, err := fmt.Fprintf(w, "%s.%s\t%s\t%s\t%d\t%s\t%s\n", r.Database, r.Table, r.Engine, r.Size, r.Parts, r.DisksStr, textFlags(r)); err != nil {
 			return err
 		}
 		totalBytes += r.TotalBytes
 		totalParts += r.Parts
 	}
-	if _, err := fmt.Fprintln(w, "-----\t----\t-----\t-----\t-----"); err != nil {
+	if _, err := fmt.Fprintln(w, "-----\t------\t----\t-----\t-----\t-----"); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(w, "TOTAL (%d tables)\t%s\t%d\t\t\n", len(s.Rows), utils.FormatBytes(totalBytes), totalParts); err != nil {
+	if _, err := fmt.Fprintf(w, "TOTAL (%d tables)\t\t%s\t%d\t\t\n", len(s.Rows), utils.FormatBytes(totalBytes), totalParts); err != nil {
 		return err
 	}
 	return flush()

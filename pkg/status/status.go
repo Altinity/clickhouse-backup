@@ -291,6 +291,22 @@ func (status *AsyncStatus) SetResult(commandId int, result string) {
 	row.Result = result
 }
 
+// SetError fills the error of a row without failing it, Stop keeps the status success when the command returns no error.
+// `tables` reports its warnings this way, https://github.com/Altinity/clickhouse-backup/issues/1688
+func (status *AsyncStatus) SetError(commandId int, msg string) {
+	if msg == "" {
+		return
+	}
+	status.Lock()
+	defer status.Unlock()
+	row := status.rowLocked(commandId)
+	if row == nil {
+		log.Warn().Msgf("api.status.setError -> commandId=%d not found", commandId)
+		return
+	}
+	row.Error = msg
+}
+
 func (status *AsyncStatus) Stop(commandId int, err error) {
 	status.Lock()
 	row := status.rowLocked(commandId)

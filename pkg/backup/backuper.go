@@ -63,6 +63,8 @@ type Backuper struct {
 	DryRun bool
 	// DryRunResult holds the report produced when DryRun is set, so REST API handlers can read it after the command returns
 	DryRunResult *DryRunReport
+	// tablesWarnings - warnings of `tables` about a backup, started from the API they go to the error column of the status row, see issues/1688
+	tablesWarnings []string
 	// EmbeddedOnClusterWorker - run only the node local part of an embedded BACKUP/RESTORE ON CLUSTER, see issues/928
 	EmbeddedOnClusterWorker bool
 	// skipEmbeddedClusterFanOut - create_remote/restore_remote drive the worker nodes themselves, the inner create/restore must not

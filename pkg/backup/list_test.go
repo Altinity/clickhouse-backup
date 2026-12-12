@@ -8,7 +8,9 @@ import (
 	"testing"
 
 	"github.com/Altinity/clickhouse-backup/v2/pkg/config"
+	"github.com/Altinity/clickhouse-backup/v2/pkg/metadata"
 
+	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
@@ -308,4 +310,89 @@ func TestBuildInfoResults(t *testing.T) {
 	assert.EqualValues(t, 200, results[0].TotalBytes)
 	assert.Equal(t, "200B", results[0].TotalSize)
 	assert.Equal(t, 4, results[0].TotalParts)
+}
+
+// https://github.com/Altinity/clickhouse-backup/issues/1688
+func TestTableEngineFromQuery(t *testing.T) {
+	cases := map[string]string{
+		"CREATE TABLE db.t (id UInt64) ENGINE = MergeTree ORDER BY id": "MergeTree",
+		"CREATE TABLE db.t UUID '00000000-0000-0000-0000-000000000001' (id UInt64) ENGINE=ReplicatedMergeTree('/clickhouse/tables/{shard}/{database}/{table}', '{replica}') ORDER BY id": "ReplicatedMergeTree",
+		"CREATE TABLE db.t (id UInt64) ENGINE = ReplicatedReplacingMergeTree ORDER BY id":                                                                                                "ReplicatedReplacingMergeTree",
+		"ATTACH TABLE db.t (id UInt64) ENGINE = Distributed('cluster', 'db', 't', rand())":                                                                                               "Distributed",
+		"CREATE TABLE db.t (s String DEFAULT 'x') ENGINE = Kafka SETTINGS kafka_broker_list = 'kafka:9092'":                                                                              "Kafka",
+		"CREATE MATERIALIZED VIEW db.mv ENGINE = MergeTree ORDER BY id AS SELECT id FROM db.t":                                                                                           "MaterializedView",
+		"CREATE MATERIALIZED VIEW db.mv TO db.dst AS SELECT id FROM db.t":                                                                                                                "MaterializedView",
+		"CREATE OR REPLACE VIEW db.v AS SELECT 1":                                                                                                                                        "View",
+		"CREATE LIVE VIEW db.lv AS SELECT 1":                                                                                                                                             "LiveView",
+		"CREATE WINDOW VIEW db.wv ENGINE = Memory AS SELECT 1":                                                                                                                           "WindowView",
+		"CREATE DICTIONARY db.d (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 't')) LAYOUT(FLAT()) LIFETIME(0)":                                                                     "Dictionary",
+		"CREATE TABLE db.t AS db.other":                                                                                                                                                  "unknown",
+		"":                                                                                                                                                                               "unknown",
+	}
+	for query, expected := range cases {
+		assert.Equal(t, expected, tableEngineFromQuery(query), query)
+	}
+}
+
+// sharded is absent for non replicated tables in JSON and empty in CSV
+func TestTableRowSharded(t *testing.T) {
+	sharded := false
+	rows := []TableRow{
+		{Database: "db1", Table: "replicated", Engine: "ReplicatedMergeTree", Sharded: &sharded, Disks: []string{}},
+		{Database: "db1", Table: "local", Engine: "MergeTree", Disks: []string{}},
+	}
+	data, err := json.Marshal(rows)
+	require.NoError(t, err)
+	var got []map[string]interface{}
+	require.NoError(t, json.Unmarshal(data, &got))
+	assert.Equal(t, "ReplicatedMergeTree", got[0]["engine"])
+	assert.Equal(t, false, got[0]["sharded"])
+	assert.Equal(t, "MergeTree", got[1]["engine"])
+	assert.NotContains(t, got[1], "sharded")
+
+	out, err := captureStdout(t, func() error { return printLiveTableRows(rows, "csv") })
+	require.NoError(t, err)
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	require.Len(t, lines, 3)
+	assert.True(t, strings.HasPrefix(lines[0], "database,table,engine,sharded,"), lines[0])
+	assert.True(t, strings.HasPrefix(lines[1], "db1,replicated,ReplicatedMergeTree,false,"), lines[1])
+	assert.True(t, strings.HasPrefix(lines[2], "db1,local,MergeTree,,"), lines[2])
+}
+
+// a table without readable metadata is still listed with engine "unknown", the warning is kept for system.backup_actions, issue 1688
+func TestTableRowWithoutMetadata(t *testing.T) {
+	b := NewBackuper(config.DefaultConfig())
+	row := b.tableRowWithoutMetadata(metadata.TableTitle{Database: "db", Table: "t"}, "can't load table metadata, skipping size/parts", errors.New("no such file"))
+	assert.Equal(t, TableRow{Database: "db", Table: "t", Engine: "unknown", Disks: []string{}}, row)
+	assert.Equal(t, []string{"db.t: can't load table metadata, skipping size/parts: no such file"}, b.tablesWarnings)
+}
+
+// text format shows ENGINE and sharded/non-sharded of Replicated* tables in FLAGS, issue 1688
+func TestTextEngineAndShardedFlags(t *testing.T) {
+	sharded, nonSharded := true, false
+	sections := []tableSection{{BackupName: "b", BackupType: "remote", Rows: []TableRow{
+		{Database: "db", Table: "r1", Engine: "ReplicatedMergeTree", Sharded: &sharded, Size: "1B", TotalBytes: 1, Parts: 1, DisksStr: "default"},
+		{Database: "db", Table: "r2", Engine: "ReplicatedMergeTree", Sharded: &nonSharded, Size: "1B", TotalBytes: 1, Parts: 1, DisksStr: "default"},
+		{Database: "db", Table: "v", Engine: "View", Skip: true},
+	}}}
+	out, err := captureStdout(t, func() error { return printBackupSections(sections, "text") })
+	require.NoError(t, err)
+	fields := map[string][]string{}
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) > 0 {
+			fields[f[0]] = f
+		}
+	}
+	assert.Equal(t, []string{"TABLE", "ENGINE", "SIZE", "PARTS", "DISKS", "FLAGS"}, fields["TABLE"])
+	assert.Equal(t, []string{"db.r1", "ReplicatedMergeTree", "1B", "1", "default", "sharded"}, fields["db.r1"])
+	assert.Equal(t, []string{"db.r2", "ReplicatedMergeTree", "1B", "1", "default", "non-sharded"}, fields["db.r2"])
+	assert.Equal(t, []string{"db.v", "View", "0", "skip"}, fields["db.v"])
+	assert.Contains(t, out, "TOTAL (3 tables)")
+
+	out, err = captureStdout(t, func() error {
+		return printLiveTableRows([]TableRow{{Database: "db", Table: "t", Engine: "MergeTree", Size: "1B", Parts: 1, DisksStr: "default", BackupType: "full"}}, "text")
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"db.t", "MergeTree", "1B", "1", "default", "full"}, strings.Fields(out))
 }
