@@ -3,7 +3,9 @@ package backup
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"os"
+	"path"
 	"strings"
 	"testing"
 
@@ -359,12 +361,120 @@ func TestTableRowSharded(t *testing.T) {
 	assert.True(t, strings.HasPrefix(lines[2], "db1,local,MergeTree,,"), lines[2])
 }
 
-// a table without readable metadata is still listed with engine "unknown", the warning is kept for system.backup_actions, issue 1688
-func TestTableRowWithoutMetadata(t *testing.T) {
+// a table without readable metadata is still listed with engine "unknown", the warnings are kept for system.backup_actions,
+// an embedded ON CLUSTER backup takes the metadata of the first shards/N/replicas/M where it exists, issue 1688
+func TestCollectTablesFromBackupMetadata(t *testing.T) {
 	b := NewBackuper(config.DefaultConfig())
-	row := b.tableRowWithoutMetadata(metadata.TableTitle{Database: "db", Table: "t"}, "can't load table metadata, skipping size/parts", errors.New("no such file"))
-	assert.Equal(t, TableRow{Database: "db", Table: "t", Engine: "unknown", Disks: []string{}}, row)
-	assert.Equal(t, []string{"db.t: can't load table metadata, skipping size/parts: no such file"}, b.tablesWarnings)
+	tm := func(query string, size int64, parts ...string) *metadata.TableMetadata {
+		result := &metadata.TableMetadata{Database: "db", Table: "local", Query: query, TotalBytes: uint64(size), Size: map[string]int64{"default": size}, Parts: map[string][]metadata.Part{"default": {}}}
+		for _, part := range parts {
+			result.Parts["default"] = append(result.Parts["default"], metadata.Part{Name: part})
+		}
+		return result
+	}
+	byPrefix := map[string]map[string]*metadata.TableMetadata{
+		"shards/1/replicas/1": {"local": tm("CREATE TABLE db.local (id UInt64) ENGINE = MergeTree ORDER BY id", 10, "all_1_1_0")},
+		"shards/2/replicas/1": {"local": tm("CREATE TABLE db.local (id UInt64) ENGINE = MergeTree ORDER BY id", 5, "all_1_1_0", "all_2_2_0")},
+	}
+	read := func(prefix string, title metadata.TableTitle) (*metadata.TableMetadata, error, error) {
+		if result, exists := byPrefix[prefix][title.Table]; exists {
+			return result, nil, nil
+		}
+		return nil, errors.Wrap(errors.New("no such file"), "can't load table metadata, skipping size/parts"), nil
+	}
+	rows, err := b.collectTablesFromBackupMetadata(context.Background(), []metadata.TableTitle{{Database: "db", Table: "local"}, {Database: "db", Table: "lost"}}, []string{"shards/1/replicas/1", "shards/2/replicas/1"}, false, false, read, nil)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	assert.Equal(t, "MergeTree", rows[0].Engine)
+	assert.Equal(t, uint64(10), rows[0].TotalBytes)
+	assert.Equal(t, 1, rows[0].Parts)
+	assert.Equal(t, TableRow{Database: "db", Table: "lost", Engine: "unknown", Disks: []string{}}, rows[1])
+	assert.Equal(t, []string{
+		"db.lost (shards/1/replicas/1): can't load table metadata, skipping size/parts: no such file",
+		"db.lost (shards/2/replicas/1): can't load table metadata, skipping size/parts: no such file",
+	}, b.tablesWarnings)
+
+	// the flat layout has one empty prefix, the warning has no prefix
+	b.tablesWarnings = nil
+	_, err = b.collectTablesFromBackupMetadata(context.Background(), []metadata.TableTitle{{Database: "db", Table: "lost"}}, []string{""}, false, false, read, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"db.lost: can't load table metadata, skipping size/parts: no such file"}, b.tablesWarnings)
+
+	// an unreadable .backup lists the tables of an embedded ON CLUSTER backup without parts and sizes
+	b.tablesWarnings = nil
+	rows, err = b.collectTablesFromBackupMetadata(context.Background(), []metadata.TableTitle{{Database: "db", Table: "local"}}, []string{"shards/1/replicas/1"}, false, false, read, func() (io.ReadCloser, error) {
+		return nil, errors.New("not found")
+	})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "MergeTree", rows[0].Engine)
+	assert.Equal(t, 0, rows[0].Parts)
+	assert.Equal(t, uint64(0), rows[0].TotalBytes)
+	assert.Equal(t, []string{"can't read .backup of embedded ON CLUSTER backup, skipping size/parts: not found"}, b.tablesWarnings)
+}
+
+// BACKUP ON CLUSTER of 2 shards x 1 replica, tables_1688_global has one zookeeper path on both shards, tables_1688_sharded
+// has a zookeeper path per shard and its part of shard 1 has the same content as the part of tables_1688_global,
+// so ClickHouse stores it once and references it by <data_file>, the parts are counted the way RESTORE inserts them, issue 1688
+const embeddedClusterManifestXML = `<?xml version="1.0"?>
+<config>
+    <version>1</version>
+    <contents>
+        <file><name>shards/1/replicas/1/metadata/default/tables_1688_global.sql</name><size>200</size><checksum>a</checksum></file>
+        <file><name>shards/1/replicas/1/data/default/tables_1688_global/all_0_0_0/data.bin</name><size>100</size><checksum>b</checksum></file>
+        <file><name>shards/1/replicas/1/data/default/tables_1688_global/all_0_0_0/checksums.txt</name><size>10</size><checksum>c</checksum></file>
+        <file><name>shards/2/replicas/1/data/default/tables_1688_global/all_0_0_0/data.bin</name><size>100</size><checksum>b</checksum><data_file>shards/1/replicas/1/data/default/tables_1688_global/all_0_0_0/data.bin</data_file></file>
+        <file><name>shards/2/replicas/1/data/default/tables_1688_global/all_0_0_0/checksums.txt</name><size>10</size><checksum>c</checksum><data_file>shards/1/replicas/1/data/default/tables_1688_global/all_0_0_0/checksums.txt</data_file></file>
+        <file><name>shards/1/replicas/1/data/default/tables_1688_sharded/all_0_0_0/data.bin</name><size>100</size><checksum>b</checksum><data_file>shards/1/replicas/1/data/default/tables_1688_global/all_0_0_0/data.bin</data_file></file>
+        <file><name>shards/1/replicas/1/data/default/tables_1688_sharded/mutations/0000000001.txt</name><size>50</size><checksum>m</checksum></file>
+        <file><name>shards/2/replicas/1/data/default/tables_1688_sharded/all_0_0_0/data.bin</name><size>70</size><checksum>d</checksum></file>
+        <file><name>shards/1/replicas/1/data/default/tables_1688_local/all_1_1_0/data.bin</name><size>30</size><checksum>e</checksum></file>
+        <file><name>shards/2/replicas/1/data/default/tables_1688_local/all_1_1_0/data.bin</name><size>30</size><checksum>e</checksum><data_file>shards/1/replicas/1/data/default/tables_1688_local/all_1_1_0/data.bin</data_file></file>
+        <file><name>shards/1/replicas/1/data/default/other/all_1_1_0/data.bin</name><size>1</size><checksum>f</checksum></file>
+    </contents>
+</config>
+`
+
+func TestApplyEmbeddedClusterManifest(t *testing.T) {
+	b := NewBackuper(config.DefaultConfig())
+	tables := ListOfTables{
+		{Database: "default", Table: "tables_1688_global", Query: "CREATE TABLE default.tables_1688_global (id UInt64) ENGINE = ReplicatedMergeTree('/clickhouse/tables/g', '{replica}') ORDER BY id", Parts: map[string][]metadata.Part{"default": {}}},
+		{Database: "default", Table: "tables_1688_sharded", Query: "CREATE TABLE default.tables_1688_sharded (id UInt64) ENGINE = ReplicatedMergeTree('/clickhouse/tables/s_{shard2}', '{replica}') ORDER BY id", Parts: map[string][]metadata.Part{"default": {}}},
+		{Database: "default", Table: "tables_1688_local", Query: "CREATE TABLE default.tables_1688_local (id UInt64) ENGINE = MergeTree ORDER BY id", Parts: map[string][]metadata.Part{"default": {}}},
+	}
+	nonSharded, sharded := false, true
+	rows := []TableRow{
+		{Database: "default", Table: "tables_1688_global", Sharded: &nonSharded},
+		{Database: "default", Table: "tables_1688_sharded", Sharded: &sharded},
+		{Database: "default", Table: "tables_1688_local"},
+	}
+	require.NoError(t, b.applyEmbeddedClusterManifest(rows, tables, true, false, func() (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader(embeddedClusterManifestXML)), nil
+	}))
+	assert.Empty(t, b.tablesWarnings)
+	summary := map[string][3]interface{}{}
+	for _, row := range rows {
+		summary[row.Table] = [3]interface{}{row.Parts, row.TotalBytes, row.Sharded}
+	}
+	assert.Equal(t, map[string][3]interface{}{
+		"tables_1688_global":  {1, uint64(110), &nonSharded},
+		"tables_1688_sharded": {2, uint64(170), &sharded},
+		"tables_1688_local":   {2, uint64(60), (*bool)(nil)},
+	}, summary)
+	assert.Equal(t, "ReplicatedMergeTree", rows[1].Engine)
+	assert.Equal(t, []string{"default"}, rows[1].Disks)
+	require.Len(t, rows[1].PartsList, 2)
+	assert.Equal(t, "all_0_0_0", rows[1].PartsList[0].Name)
+}
+
+func TestLocalEmbeddedClusterPrefixes(t *testing.T) {
+	dir := t.TempDir()
+	for _, prefix := range []string{"shards/1/replicas/1", "shards/1/replicas/2", "shards/2/replicas/1"} {
+		require.NoError(t, os.MkdirAll(path.Join(dir, prefix, "metadata"), 0o755))
+	}
+	prefixes, err := localEmbeddedClusterPrefixes(dir)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"shards/1/replicas/1", "shards/1/replicas/2", "shards/2/replicas/1"}, prefixes)
 }
 
 // text format shows ENGINE and sharded/non-sharded of Replicated* tables in FLAGS, issue 1688
