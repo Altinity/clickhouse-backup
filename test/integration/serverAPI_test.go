@@ -710,17 +710,17 @@ func testAPIBackupActionsSkipCommands(t *testing.T, r *require.Assertions, env *
 // just a row count.
 func dumpBackupActions(r *require.Assertions, env *TestEnvironment) string {
 	rows := make([]struct {
-		Command     string `ch:"command"`
-		Status      string `ch:"status"`
-		Start       string `ch:"start"`
-		Finish      string `ch:"finish"`
-		Error       string `ch:"error"`
-		OperationId string `ch:"operation_id"`
+		Command     string    `ch:"command"`
+		Status      string    `ch:"status"`
+		Start       time.Time `ch:"start"`
+		Finish      time.Time `ch:"finish"`
+		Error       string    `ch:"error"`
+		OperationId string    `ch:"operation_id"`
 	}, 0)
-	r.NoError(env.ch.StructSelect(&rows, "SELECT command, status, toString(start) AS start, toString(finish) AS finish, error, operation_id FROM system.backup_actions ORDER BY start"))
+	r.NoError(env.ch.StructSelect(&rows, "SELECT command, status, start, finish, error, operation_id FROM system.backup_actions ORDER BY start"))
 	dump := fmt.Sprintf("system.backup_actions (%d rows):", len(rows))
 	for _, row := range rows {
-		dump += fmt.Sprintf("\n  command=%q status=%q start=%q finish=%q operation_id=%q error=%q",
+		dump += fmt.Sprintf("\n  command=%q status=%q start=%s finish=%s operation_id=%q error=%q",
 			row.Command, row.Status, row.Start, row.Finish, row.OperationId, row.Error)
 	}
 	return dump
