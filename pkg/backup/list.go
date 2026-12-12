@@ -1075,7 +1075,7 @@ var createViewKindEngines = map[string]string{
 }
 
 // tableEngineFromQuery returns the engine name of a backup table from its CREATE query, the same value as system.tables.engine,
-// empty when the query has no engine, e.g. `CREATE TABLE t AS other_table`
+// "unknown" when the query has no engine, e.g. `CREATE TABLE t AS other_table`
 func tableEngineFromQuery(query string) string {
 	if m := createViewKindRE.FindStringSubmatch(query); m != nil {
 		return createViewKindEngines[strings.ToUpper(strings.Join(strings.Fields(m[1]), " "))]
@@ -1083,7 +1083,7 @@ func tableEngineFromQuery(query string) string {
 	if m := tableEngineRE.FindStringSubmatch(query); m != nil {
 		return m[1]
 	}
-	return ""
+	return "unknown"
 }
 
 // partsListFromMetadata lists every part stored in a backup's TableMetadata, deriving each

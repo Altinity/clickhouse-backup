@@ -324,8 +324,8 @@ func TestTableEngineFromQuery(t *testing.T) {
 		"CREATE LIVE VIEW db.lv AS SELECT 1":                                                                                                                                             "LiveView",
 		"CREATE WINDOW VIEW db.wv ENGINE = Memory AS SELECT 1":                                                                                                                           "WindowView",
 		"CREATE DICTIONARY db.d (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 't')) LAYOUT(FLAT()) LIFETIME(0)":                                                                     "Dictionary",
-		"CREATE TABLE db.t AS db.other":                                                                                                                                                  "",
-		"":                                                                                                                                                                               "",
+		"CREATE TABLE db.t AS db.other":                                                                                                                                                  "unknown",
+		"":                                                                                                                                                                               "unknown",
 	}
 	for query, expected := range cases {
 		assert.Equal(t, expected, tableEngineFromQuery(query), query)
