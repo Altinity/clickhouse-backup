@@ -711,6 +711,8 @@ func (b *Backuper) PrintTables(printAll bool, tablePattern, remoteBackup, localB
 		for i := range sections {
 			sortTableRows(sections[i].Rows)
 		}
+		// warnings don't fail `tables`, a partially downloaded backup is still listed, the client reads them from the error column
+		status.Current.SetError(commandId, strings.Join(b.tablesWarnings, "\n"))
 		results := buildInfoResults(sections)
 		if len(results) == 1 {
 			return setTablesResult(commandId, results[0])
@@ -914,7 +916,7 @@ func (b *Backuper) collectTablesFromLocalBackup(ctx context.Context, backupName,
 	}
 	filtered := filterBackupTablesByPattern(localBackup.Tables, tablePattern)
 	if len(filtered) == 0 && tablePattern != "" {
-		log.Warn().Msgf("no tables matching pattern '%s' found in local backup '%s'", tablePattern, backupName)
+		b.tablesWarning(fmt.Sprintf("no tables matching pattern '%s' found in local backup '%s'", tablePattern, backupName))
 	}
 	rows := make([]TableRow, 0, len(filtered))
 	tables := make(ListOfTables, 0, len(filtered))
@@ -925,12 +927,10 @@ func (b *Backuper) collectTablesFromLocalBackup(ctx context.Context, backupName,
 			return nil, ctx.Err()
 		default:
 		}
-		tableName := fmt.Sprintf("%s.%s", t.Database, t.Table)
 		tmFile := path.Join(metadataPath, common.TablePathEncode(t.Database), fmt.Sprintf("%s.json", common.TablePathEncode(t.Table)))
 		var tm metadata.TableMetadata
 		if _, err := tm.Load(tmFile); err != nil {
-			log.Warn().Str("table", tableName).Err(err).Msg("can't load table metadata, skipping size/parts")
-			rows = append(rows, TableRow{Database: t.Database, Table: t.Table, Disks: []string{}, Skip: b.shouldSkipByTableName(tableName) || IsInformationSchema(t.Database)})
+			rows = append(rows, b.tableRowWithoutMetadata(t, "can't load table metadata, skipping size/parts", err))
 			continue
 		}
 		rows = append(rows, b.tableRowFromMetadata(t, &tm, listParts, listPartitions))
@@ -984,7 +984,7 @@ func (b *Backuper) collectTablesFromRemoteBackup(ctx context.Context, backupName
 
 	filtered := filterBackupTablesByPattern(remoteBackupMeta.Tables, tablePattern)
 	if len(filtered) == 0 && tablePattern != "" {
-		log.Warn().Msgf("no tables matching pattern '%s' found in remote backup '%s'", tablePattern, backupName)
+		b.tablesWarning(fmt.Sprintf("no tables matching pattern '%s' found in remote backup '%s'", tablePattern, backupName))
 	}
 	rows := make([]TableRow, 0, len(filtered))
 	tables := make(ListOfTables, 0, len(filtered))
@@ -994,12 +994,10 @@ func (b *Backuper) collectTablesFromRemoteBackup(ctx context.Context, backupName
 			return nil, ctx.Err()
 		default:
 		}
-		tableName := fmt.Sprintf("%s.%s", t.Database, t.Table)
 		tmPath := path.Join(backupName, "metadata", common.TablePathEncode(t.Database), fmt.Sprintf("%s.json", common.TablePathEncode(t.Table)))
 		tmReader, err := b.dst.GetFileReader(ctx, tmPath)
 		if err != nil {
-			log.Warn().Str("table", tableName).Err(err).Msg("can't read remote table metadata, skipping size/parts")
-			rows = append(rows, TableRow{Database: t.Database, Table: t.Table, Disks: []string{}, Skip: b.shouldSkipByTableName(tableName) || IsInformationSchema(t.Database)})
+			rows = append(rows, b.tableRowWithoutMetadata(t, "can't read remote table metadata, skipping size/parts", err))
 			continue
 		}
 		data, readErr := io.ReadAll(tmReader)
@@ -1011,8 +1009,7 @@ func (b *Backuper) collectTablesFromRemoteBackup(ctx context.Context, backupName
 		}
 		var tm metadata.TableMetadata
 		if jsonErr := json.Unmarshal(data, &tm); jsonErr != nil {
-			log.Warn().Str("table", tableName).Err(jsonErr).Msg("can't unmarshal remote table metadata, skipping size/parts")
-			rows = append(rows, TableRow{Database: t.Database, Table: t.Table, Disks: []string{}, Skip: b.shouldSkipByTableName(tableName) || IsInformationSchema(t.Database)})
+			rows = append(rows, b.tableRowWithoutMetadata(t, "can't unmarshal remote table metadata, skipping size/parts", jsonErr))
 			continue
 		}
 		rows = append(rows, b.tableRowFromMetadata(t, &tm, listParts, listPartitions))
@@ -1022,6 +1019,20 @@ func (b *Backuper) collectTablesFromRemoteBackup(ctx context.Context, backupName
 		return nil, errors.Wrap(err, "collectTablesFromRemoteBackup")
 	}
 	return rows, nil
+}
+
+// tablesWarning logs a warning of `tables` and keeps it for the error column of the status row
+func (b *Backuper) tablesWarning(msg string) {
+	log.Warn().Msg(msg)
+	b.tablesWarnings = append(b.tablesWarnings, msg)
+}
+
+// tableRowWithoutMetadata is the row of a backup table whose metadata can't be read, e.g. a partially downloaded backup,
+// the table is still listed, without size, parts and engine
+func (b *Backuper) tableRowWithoutMetadata(t metadata.TableTitle, msg string, err error) TableRow {
+	tableName := fmt.Sprintf("%s.%s", t.Database, t.Table)
+	b.tablesWarning(fmt.Sprintf("%s: %s: %v", tableName, msg, err))
+	return TableRow{Database: t.Database, Table: t.Table, Engine: "unknown", Disks: []string{}, Skip: b.shouldSkipByTableName(tableName) || IsInformationSchema(t.Database)}
 }
 
 // tableRowFromMetadata builds a TableRow from a backup's TableMetadata. listParts/listPartitions

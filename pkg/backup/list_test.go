@@ -8,7 +8,9 @@ import (
 	"testing"
 
 	"github.com/Altinity/clickhouse-backup/v2/pkg/config"
+	"github.com/Altinity/clickhouse-backup/v2/pkg/metadata"
 
+	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
@@ -355,4 +357,12 @@ func TestTableRowSharded(t *testing.T) {
 	assert.True(t, strings.HasPrefix(lines[0], "database,table,engine,sharded,"), lines[0])
 	assert.True(t, strings.HasPrefix(lines[1], "db1,replicated,ReplicatedMergeTree,false,"), lines[1])
 	assert.True(t, strings.HasPrefix(lines[2], "db1,local,MergeTree,,"), lines[2])
+}
+
+// a table without readable metadata is still listed with engine "unknown", the warning is kept for system.backup_actions, issue 1688
+func TestTableRowWithoutMetadata(t *testing.T) {
+	b := NewBackuper(config.DefaultConfig())
+	row := b.tableRowWithoutMetadata(metadata.TableTitle{Database: "db", Table: "t"}, "can't load table metadata, skipping size/parts", errors.New("no such file"))
+	assert.Equal(t, TableRow{Database: "db", Table: "t", Engine: "unknown", Disks: []string{}}, row)
+	assert.Equal(t, []string{"db.t: can't load table metadata, skipping size/parts: no such file"}, b.tablesWarnings)
 }

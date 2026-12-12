@@ -904,7 +904,7 @@ Will return result for each command as separate json string in each line.
 
 A command executed with `--dry-run` fills the `result` field of its status row with the dry-run report, see `GET /backup/status`.
 
-`tables` accepts the same arguments as the CLI command (`--remote-backup`, `--local-backup`, `--tables`, `--all`, `--parts`, `--partitions`) and runs synchronously, the `result` field of its status row holds the `--format=json` output, see `GET /backup/tables` for the fields. It isn't blocked by other commands in progress:
+`tables` accepts the same arguments as the CLI command (`--remote-backup`, `--local-backup`, `--tables`, `--all`, `--parts`, `--partitions`) and runs synchronously, the `result` field of its status row holds the `--format=json` output, see `GET /backup/tables` for the fields. Warnings, e.g. table metadata which can't be read in a partially downloaded backup, don't fail `tables`: such a table is listed with `engine` `unknown` and without size and parts, the warnings are in the `error` field while `status` stays `success`. It isn't blocked by other commands in progress:
 ```sql
 INSERT INTO system.backup_actions(command) VALUES ('tables --remote-backup=backup_name');
 SELECT status, error, result FROM system.backup_actions WHERE command='tables --remote-backup=backup_name';

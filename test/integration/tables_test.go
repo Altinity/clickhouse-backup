@@ -362,7 +362,20 @@ func TestTablesBackupActions(t *testing.T) {
 	r.NoError(env.ch.Select(&rows, "SELECT status, error, result FROM system.backup_actions WHERE command=?", command))
 	r.Len(rows, 1)
 	r.Equal(status.SuccessStatus, rows[0].Status, rows[0].Error)
+	r.Empty(rows[0].Error)
 	checkRows(rows[0].Result)
+
+	// a partially downloaded backup is still listed, the warnings go to the error column, the status stays success
+	env.DockerExecNoError(r, "clickhouse-backup", "rm", "/var/lib/clickhouse/backup/"+backupName+"/metadata/"+dbName+"/local.json")
+	command = "tables --local-backup=" + backupName + " --tables=" + dbName + ".*"
+	runClickHouseClientInsertSystemBackupActions(r, env, []string{command}, false)
+	rows = rows[:0]
+	r.NoError(env.ch.Select(&rows, "SELECT status, error, result FROM system.backup_actions WHERE command=?", command))
+	r.Len(rows, 1)
+	r.Equal(status.SuccessStatus, rows[0].Status, rows[0].Error)
+	r.Contains(rows[0].Error, dbName+".local: can't load table metadata, skipping size/parts")
+	r.Contains(rows[0].Result, `"table":"local","engine":"unknown"`)
+	r.Contains(rows[0].Result, `"table":"replicated","engine":"ReplicatedMergeTree","sharded":false`)
 
 	env.DockerExecNoError(r, "clickhouse-backup", "clickhouse-backup", "-c", configFile, "delete", "remote", backupName)
 	env.DockerExecNoError(r, "clickhouse-backup", "clickhouse-backup", "-c", configFile, "delete", "local", backupName)
