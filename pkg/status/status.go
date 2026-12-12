@@ -153,7 +153,7 @@ func (status *AsyncStatus) StartWithCallback(command string, operationId string,
 	row := &ActionRow{
 		ActionRowStatus: ActionRowStatus{
 			Command:     command,
-			Start:       now.Format(common.TimeFormat),
+			Start:       now.UTC().Format(common.TimeFormat),
 			Status:      InProgressStatus,
 			OperationId: operationId,
 		},
@@ -321,7 +321,7 @@ func (status *AsyncStatus) Stop(commandId int, err error) {
 		row.Error = err.Error()
 	}
 	row.Status = s
-	row.Finish = time.Now().Format(common.TimeFormat)
+	row.Finish = time.Now().UTC().Format(common.TimeFormat)
 	row.Ctx = nil
 	row.Cancel = nil
 	log.Debug().Msgf("api.status.stop -> status.commands[%d] == %+v", commandId, *row)
@@ -408,7 +408,7 @@ func (status *AsyncStatus) Cancel(command string, err error) (string, error) {
 	}
 	status.commands[commandId].Error = err.Error()
 	status.commands[commandId].Status = CancelStatus
-	status.commands[commandId].Finish = time.Now().Format(common.TimeFormat)
+	status.commands[commandId].Finish = time.Now().UTC().Format(common.TimeFormat)
 	canceledCommand := status.commands[commandId].Command
 	done := status.commands[commandId].Done
 	log.Debug().Msgf("api.status.cancel -> status.commands[%d] == %+v", commandId, status.commands[commandId])
@@ -455,7 +455,7 @@ func (status *AsyncStatus) CancelAll(cancelMsg string) []string {
 		}
 		status.commands[commandId].Status = CancelStatus
 		status.commands[commandId].Error = cancelMsg
-		status.commands[commandId].Finish = time.Now().Format(common.TimeFormat)
+		status.commands[commandId].Finish = time.Now().UTC().Format(common.TimeFormat)
 		log.Debug().Msgf("api.status.cancel -> status.commands[%d] == %+v", commandId, status.commands[commandId])
 	}
 	status.Unlock()

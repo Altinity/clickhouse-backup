@@ -378,7 +378,7 @@ type actionsResultsRow struct {
 	Operation string `json:"operation"`
 }
 
-// CREATE TABLE system.backup_actions (command String, start DateTime, finish DateTime, status String, error String, operation_id String, result String) ENGINE=URL('http://127.0.0.1:7171/backup/actions?user=user&pass=pass', JSONEachRow)
+// CREATE TABLE system.backup_actions (command String, start DateTime('UTC'), finish DateTime('UTC'), status String, error String, operation_id String, result String) ENGINE=URL('http://127.0.0.1:7171/backup/actions?user=user&pass=pass', JSONEachRow)
 // INSERT INTO system.backup_actions (command) VALUES ('create backup_name')
 // INSERT INTO system.backup_actions (command) VALUES ('upload backup_name')
 func (api *APIServer) actions(w http.ResponseWriter, r *http.Request) {
@@ -941,7 +941,7 @@ func (api *APIServer) getTablesWithSkip(tables []clickhouse.Table) []clickhouse.
 }
 
 // httpListHandler - display list of all backups stored locally and remotely, could run in parallel independent of allow_parallel=true
-// CREATE TABLE system.backup_list (name String, created DateTime, size Int64, location String, desc String) ENGINE=URL('http://127.0.0.1:7171/backup/list?user=user&pass=pass', JSONEachRow)
+// CREATE TABLE system.backup_list (name String, created DateTime('UTC'), size Int64, location String, desc String) ENGINE=URL('http://127.0.0.1:7171/backup/list?user=user&pass=pass', JSONEachRow)
 // SELECT * FROM system.backup_list
 func (api *APIServer) httpListHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodHead {
@@ -1012,7 +1012,7 @@ func (api *APIServer) httpListHandler(w http.ResponseWriter, r *http.Request) {
 			}
 			backupsJSON = append(backupsJSON, backupJSON{
 				Name:                item.BackupName,
-				Created:             item.CreationDate.In(time.Local).Format(common.TimeFormat),
+				Created:             item.CreationDate.UTC().Format(common.TimeFormat),
 				Size:                item.GetFullSize(),
 				DataSize:            item.DataSize,
 				ObjectDiskSize:      item.ObjectDiskSize,
@@ -1051,7 +1051,7 @@ func (api *APIServer) httpListHandler(w http.ResponseWriter, r *http.Request) {
 			fullSize := item.GetFullSize()
 			backupsJSON = append(backupsJSON, backupJSON{
 				Name:                item.BackupName,
-				Created:             item.CreationDate.In(time.Local).Format(common.TimeFormat),
+				Created:             item.CreationDate.UTC().Format(common.TimeFormat),
 				Size:                fullSize,
 				DataSize:            item.DataSize,
 				ObjectDiskSize:      item.ObjectDiskSize,
@@ -3010,11 +3010,11 @@ func (api *APIServer) CreateIntegrationTables() error {
 	if err != nil {
 		return errors.Wrap(err, "CreateIntegrationTables GetDefaultPath")
 	}
-	query := fmt.Sprintf("CREATE TABLE system.backup_actions (command String, start DateTime, finish DateTime, status String, error String, operation_id String, result String) ENGINE=URL('%s://%s:%s/backup/actions%s', JSONEachRow) %s", schema, host, port, auth, settings)
+	query := fmt.Sprintf("CREATE TABLE system.backup_actions (command String, start DateTime('UTC'), finish DateTime('UTC'), status String, error String, operation_id String, result String) ENGINE=URL('%s://%s:%s/backup/actions%s', JSONEachRow) %s", schema, host, port, auth, settings)
 	if err := ch.CreateTable(clickhouse.Table{Database: "system", Name: "backup_actions"}, query, true, false, "", 0, defaultDataPath, false, ""); err != nil {
 		return errors.Wrap(err, "CreateIntegrationTables backup_actions")
 	}
-	query = fmt.Sprintf("CREATE TABLE system.backup_list (name String, created DateTime, size UInt64, data_size UInt64, object_disk_size UInt64,metadata_size UInt64,rbac_size UInt64,config_size UInt64, named_collection_size UInt64, compressed_size UInt64, location String, required String, desc String) ENGINE=URL('%s://%s:%s/backup/list%s', JSONEachRow) %s", schema, host, port, auth, settings)
+	query = fmt.Sprintf("CREATE TABLE system.backup_list (name String, created DateTime('UTC'), size UInt64, data_size UInt64, object_disk_size UInt64,metadata_size UInt64,rbac_size UInt64,config_size UInt64, named_collection_size UInt64, compressed_size UInt64, location String, required String, desc String) ENGINE=URL('%s://%s:%s/backup/list%s', JSONEachRow) %s", schema, host, port, auth, settings)
 	if err := ch.CreateTable(clickhouse.Table{Database: "system", Name: "backup_list"}, query, true, false, "", 0, defaultDataPath, false, ""); err != nil {
 		return errors.Wrap(err, "CreateIntegrationTables backup_list")
 	}

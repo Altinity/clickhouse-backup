@@ -43,7 +43,8 @@ func TestServerAPI(t *testing.T) {
 	}()
 
 	log.Debug().Msg("Run `clickhouse-backup server --watch` in background")
-	env.DockerExecBackgroundNoError(r, "clickhouse-backup", "bash", "-ce", "clickhouse-backup server --watch &>>/tmp/clickhouse-backup-server.log")
+	// non-UTC TZ, start/finish/created must still be written in UTC, https://github.com/Altinity/clickhouse-backup/issues/1687
+	env.DockerExecBackgroundNoError(r, "clickhouse-backup", "bash", "-ce", "TZ=Asia/Kolkata clickhouse-backup server --watch &>>/tmp/clickhouse-backup-server.log")
 	waitForAPIServerReady(r, env, 30*time.Second)
 
 	testAPIBackupVersion(r, env)
@@ -532,6 +533,15 @@ func testAPIBackupActions(r *require.Assertions, env *TestEnvironment) {
 	r.NoError(env.ch.SelectSingleRowNoCtx(&actionsBackups, "SELECT count() FROM system.backup_list WHERE name LIKE 'backup_action%'"))
 	r.Equal(uint64(0), actionsBackups)
 
+	// server runs with TZ=Asia/Kolkata (UTC+5:30), start/finish/created must be comparable with now(), https://github.com/Altinity/clickhouse-backup/issues/1687
+	var actionsInFuture, recentActions, backupsInFuture uint64
+	r.NoError(env.ch.SelectSingleRowNoCtx(&actionsInFuture, "SELECT count() FROM system.backup_actions WHERE start > now() OR finish > now() SETTINGS empty_result_for_aggregation_by_empty_set=0"))
+	r.Equal(uint64(0), actionsInFuture, "system.backup_actions start/finish must be written in UTC\n%s", dumpBackupActions(r, env))
+	r.NoError(env.ch.SelectSingleRowNoCtx(&recentActions, "SELECT count() FROM system.backup_actions WHERE command='create actions_backup2' AND start >= now() - INTERVAL 1 HOUR SETTINGS empty_result_for_aggregation_by_empty_set=0"))
+	r.Equal(uint64(1), recentActions, "system.backup_actions start must be written in UTC\n%s", dumpBackupActions(r, env))
+	r.NoError(env.ch.SelectSingleRowNoCtx(&backupsInFuture, "SELECT count() FROM system.backup_list WHERE created > now() SETTINGS empty_result_for_aggregation_by_empty_set=0"))
+	r.Equal(uint64(0), backupsInFuture, "system.backup_list created must be written in UTC")
+
 	out, err := env.DockerExecOut("clickhouse-backup", "curl", "-sL", "http://localhost:7171/metrics")
 	r.NoError(err, "%s\nunexpected error: %v", out, err)
 	r.Contains(out, "clickhouse_backup_last_create_remote_status 1")
@@ -700,17 +710,17 @@ func testAPIBackupActionsSkipCommands(t *testing.T, r *require.Assertions, env *
 // just a row count.
 func dumpBackupActions(r *require.Assertions, env *TestEnvironment) string {
 	rows := make([]struct {
-		Command     string `ch:"command"`
-		Status      string `ch:"status"`
-		Start       string `ch:"start"`
-		Finish      string `ch:"finish"`
-		Error       string `ch:"error"`
-		OperationId string `ch:"operation_id"`
+		Command     string    `ch:"command"`
+		Status      string    `ch:"status"`
+		Start       time.Time `ch:"start"`
+		Finish      time.Time `ch:"finish"`
+		Error       string    `ch:"error"`
+		OperationId string    `ch:"operation_id"`
 	}, 0)
 	r.NoError(env.ch.StructSelect(&rows, "SELECT command, status, start, finish, error, operation_id FROM system.backup_actions ORDER BY start"))
 	dump := fmt.Sprintf("system.backup_actions (%d rows):", len(rows))
 	for _, row := range rows {
-		dump += fmt.Sprintf("\n  command=%q status=%q start=%q finish=%q operation_id=%q error=%q",
+		dump += fmt.Sprintf("\n  command=%q status=%q start=%s finish=%s operation_id=%q error=%q",
 			row.Command, row.Status, row.Start, row.Finish, row.OperationId, row.Error)
 	}
 	return dump
