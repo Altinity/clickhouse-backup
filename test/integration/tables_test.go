@@ -335,6 +335,18 @@ func TestTablesBackupActions(t *testing.T) {
 	out, err := env.DockerExecOut("clickhouse-backup", "bash", "-c", "clickhouse-backup -c "+configFile+" tables --remote-backup "+backupName+" --tables '"+dbName+".*' --format json 2>/dev/null")
 	r.NoError(err, "%s\nunexpected tables --remote-backup error: %v", out, err)
 	checkRows(out)
+	out, err = env.DockerExecOut("clickhouse-backup", "bash", "-c", "clickhouse-backup -c "+configFile+" tables --remote-backup "+backupName+" --tables '"+dbName+".*' 2>/dev/null")
+	r.NoError(err, "%s\nunexpected tables --remote-backup text error: %v", out, err)
+	textRows := map[string][]string{}
+	for _, line := range strings.Split(out, "\n") {
+		if f := strings.Fields(line); len(f) > 0 {
+			textRows[f[0]] = f
+		}
+	}
+	r.Equal([]string{"TABLE", "ENGINE", "SIZE", "PARTS", "DISKS", "FLAGS"}, textRows["TABLE"], out)
+	r.Equal("ReplicatedMergeTree", textRows[dbName+".replicated"][1], out)
+	r.Equal("non-sharded", textRows[dbName+".replicated"][len(textRows[dbName+".replicated"])-1], out)
+	r.Equal("View", textRows[dbName+".v"][1], out)
 
 	// a cluster which can't be resolved fails `tables` of a backup with Replicated* tables, other tables don't need it
 	out, err = env.DockerExecOut("clickhouse-backup", "bash", "-c", "CLICKHOUSE_SKIP_CHECK_NON_SHARDED_REPLICATED_TABLES_CLUSTER='{missing_macro_1688}' clickhouse-backup -c "+configFile+" tables --local-backup "+backupName+" --tables '"+dbName+".*' --format json")

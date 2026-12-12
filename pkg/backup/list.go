@@ -1170,6 +1170,25 @@ func sortTableRows(rows []TableRow) {
 	})
 }
 
+// textFlags renders the FLAGS column of the text format: skip or the backup type, and sharded/non-sharded
+// of Replicated* tables of a backup, https://github.com/Altinity/clickhouse-backup/issues/1688
+func textFlags(r TableRow) string {
+	var flags []string
+	if r.Skip {
+		flags = append(flags, "skip")
+	} else if r.BackupType != "" {
+		flags = append(flags, r.BackupType)
+	}
+	if r.Sharded != nil {
+		if *r.Sharded {
+			flags = append(flags, "sharded")
+		} else {
+			flags = append(flags, "non-sharded")
+		}
+	}
+	return strings.Join(flags, ",")
+}
+
 // printLiveTableRows renders rows from the live ClickHouse server (no backup header / TOTAL).
 func printLiveTableRows(rows []TableRow, format string) error {
 	switch format {
@@ -1210,11 +1229,7 @@ func printLiveTableRows(rows []TableRow, format string) error {
 	case "text", "":
 		w, flush := newStdoutTabWriter(2)
 		for _, r := range rows {
-			marker := r.BackupType
-			if r.Skip {
-				marker = "skip"
-			}
-			if _, err := fmt.Fprintf(w, "%s.%s\t%s\t%d\t%s\t%s\n", r.Database, r.Table, r.Size, r.Parts, r.DisksStr, marker); err != nil {
+			if _, err := fmt.Fprintf(w, "%s.%s\t%s\t%s\t%d\t%s\t%s\n", r.Database, r.Table, r.Engine, r.Size, r.Parts, r.DisksStr, textFlags(r)); err != nil {
 				log.Error().Msgf("printLiveTableRows Fprintf error: %v", err)
 			}
 			for _, p := range r.Partitions {
@@ -1358,29 +1373,25 @@ func renderTextSection(s tableSection) error {
 		}
 		return flush()
 	}
-	if _, err := fmt.Fprintln(w, "TABLE\tSIZE\tPARTS\tDISKS\tFLAGS"); err != nil {
+	if _, err := fmt.Fprintln(w, "TABLE\tENGINE\tSIZE\tPARTS\tDISKS\tFLAGS"); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintln(w, "-----\t----\t-----\t-----\t-----"); err != nil {
+	if _, err := fmt.Fprintln(w, "-----\t------\t----\t-----\t-----\t-----"); err != nil {
 		return err
 	}
 	var totalBytes uint64
 	var totalParts int
 	for _, r := range s.Rows {
-		marker := r.BackupType
-		if r.Skip {
-			marker = "skip"
-		}
-		if _, err := fmt.Fprintf(w, "%s.%s\t%s\t%d\t%s\t%s\n", r.Database, r.Table, r.Size, r.Parts, r.DisksStr, marker); err != nil {
+		if _, err := fmt.Fprintf(w, "%s.%s\t%s\t%s\t%d\t%s\t%s\n", r.Database, r.Table, r.Engine, r.Size, r.Parts, r.DisksStr, textFlags(r)); err != nil {
 			return err
 		}
 		totalBytes += r.TotalBytes
 		totalParts += r.Parts
 	}
-	if _, err := fmt.Fprintln(w, "-----\t----\t-----\t-----\t-----"); err != nil {
+	if _, err := fmt.Fprintln(w, "-----\t------\t----\t-----\t-----\t-----"); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(w, "TOTAL (%d tables)\t%s\t%d\t\t\n", len(s.Rows), utils.FormatBytes(totalBytes), totalParts); err != nil {
+	if _, err := fmt.Fprintf(w, "TOTAL (%d tables)\t\t%s\t%d\t\t\n", len(s.Rows), utils.FormatBytes(totalBytes), totalParts); err != nil {
 		return err
 	}
 	return flush()

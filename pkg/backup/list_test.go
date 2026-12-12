@@ -366,3 +366,33 @@ func TestTableRowWithoutMetadata(t *testing.T) {
 	assert.Equal(t, TableRow{Database: "db", Table: "t", Engine: "unknown", Disks: []string{}}, row)
 	assert.Equal(t, []string{"db.t: can't load table metadata, skipping size/parts: no such file"}, b.tablesWarnings)
 }
+
+// text format shows ENGINE and sharded/non-sharded of Replicated* tables in FLAGS, issue 1688
+func TestTextEngineAndShardedFlags(t *testing.T) {
+	sharded, nonSharded := true, false
+	sections := []tableSection{{BackupName: "b", BackupType: "remote", Rows: []TableRow{
+		{Database: "db", Table: "r1", Engine: "ReplicatedMergeTree", Sharded: &sharded, Size: "1B", TotalBytes: 1, Parts: 1, DisksStr: "default"},
+		{Database: "db", Table: "r2", Engine: "ReplicatedMergeTree", Sharded: &nonSharded, Size: "1B", TotalBytes: 1, Parts: 1, DisksStr: "default"},
+		{Database: "db", Table: "v", Engine: "View", Skip: true},
+	}}}
+	out, err := captureStdout(t, func() error { return printBackupSections(sections, "text") })
+	require.NoError(t, err)
+	fields := map[string][]string{}
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) > 0 {
+			fields[f[0]] = f
+		}
+	}
+	assert.Equal(t, []string{"TABLE", "ENGINE", "SIZE", "PARTS", "DISKS", "FLAGS"}, fields["TABLE"])
+	assert.Equal(t, []string{"db.r1", "ReplicatedMergeTree", "1B", "1", "default", "sharded"}, fields["db.r1"])
+	assert.Equal(t, []string{"db.r2", "ReplicatedMergeTree", "1B", "1", "default", "non-sharded"}, fields["db.r2"])
+	assert.Equal(t, []string{"db.v", "View", "0", "skip"}, fields["db.v"])
+	assert.Contains(t, out, "TOTAL (3 tables)")
+
+	out, err = captureStdout(t, func() error {
+		return printLiveTableRows([]TableRow{{Database: "db", Table: "t", Engine: "MergeTree", Size: "1B", Parts: 1, DisksStr: "default", BackupType: "full"}}, "text")
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"db.t", "MergeTree", "1B", "1", "default", "full"}, strings.Fields(out))
+}
