@@ -129,6 +129,19 @@ func (b *Backuper) Classify(err error) retrier.Action {
 	return retrier.Retry
 }
 
+// errWithContext wraps err with the context error when ctx is already done, a sibling goroutine failure cancels
+// the errgroup context and the in-flight request then fails with an error which doesn't wrap context.Canceled,
+// e.g. MinIO 499 ClientDisconnected, Classify would log a misleading "Will wait near ... and retry" for it
+func errWithContext(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+		return fmt.Errorf("%w: %w", ctxErr, err)
+	}
+	return err
+}
+
 // postUploadStatClassifier retries object-not-found on the stat of an object this process has just
 // written, the object may take time to become visible after a successful write,
 // see https://github.com/Altinity/clickhouse-backup/issues/1679
