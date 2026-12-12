@@ -649,6 +649,7 @@ Print list of tables: `curl -s localhost:7171/backup/tables | jq .`, exclude pat
 - Optional query argument `local_backup` (or `local-backup`) works the same as the `--local-backup=name` CLI argument: it lists tables from a local backup directly from disk (no live ClickHouse query required), with `size`, `total_bytes`, `parts`, and `disks` (JSON array) fields.
 - Optional boolean query argument `list_parts` (alias `parts`) works the same as the `--list-parts`/`--parts` CLI argument: it attaches a `parts_list` array per table (`name`, `partition_id`, and against the live server also `total_bytes`/`size`). Works standalone against the live server or together with `remote_backup`/`local_backup`; against a remote/local backup, `partition_id` is derived from the `_`-delimited prefix of each part's name (no size available there).
 - Optional boolean query argument `partitions` (alias `list_partitions`) works the same as the `--partitions`/`--list-partitions` CLI argument: it attaches a `partitions` array per table (`partition_id`, and against the live server also `partition`/`parts`/`total_bytes`/`size`), aggregated from parts. Independent of `list_parts`; against a remote/local backup, `partition_id` is derived the same way as `list_parts` (no partition value or size available there).
+- Every table has `engine`, the same value as `system.tables.engine` (`View`, `MaterializedView`, `Dictionary` for views and dictionaries), read from the CREATE query in the backup metadata for `remote_backup`/`local_backup`. `Replicated*` tables of a backup also have `sharded`: `false` when the zookeeper path resolves to one value on every shard of `skip_check_non_sharded_replicated_tables_cluster` (default `{cluster}`), compared by macro values from `system.macros` of each shard. Listing a backup with `Replicated*` tables fails when this cluster isn't found in `system.clusters`.
 
 ### GET /backup/tables/all
 
@@ -902,6 +903,12 @@ You could pass multi line json each row in POST body
 Will return result for each command as separate json string in each line.
 
 A command executed with `--dry-run` fills the `result` field of its status row with the dry-run report, see `GET /backup/status`.
+
+`tables` accepts the same arguments as the CLI command (`--remote-backup`, `--local-backup`, `--tables`, `--all`, `--parts`, `--partitions`) and runs synchronously, the `result` field of its status row holds the `--format=json` output, see `GET /backup/tables` for the fields. It isn't blocked by other commands in progress:
+```sql
+INSERT INTO system.backup_actions(command) VALUES ('tables --remote-backup=backup_name');
+SELECT status, error, result FROM system.backup_actions WHERE command='tables --remote-backup=backup_name';
+```
 
 ### GET /backup/actions
 

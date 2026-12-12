@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Altinity/clickhouse-backup/v2/pkg/status"
 )
 
 // TestTablesCommand exercises `clickhouse-backup tables` flags introduced together with
@@ -285,4 +287,84 @@ func TestTablesCommandListParts(t *testing.T) {
 	env.DockerExecNoError(r, "clickhouse-backup", "clickhouse-backup", "-c", "/etc/clickhouse-backup/config-s3.yml", "delete", "remote", testBackupName)
 	r.NoError(env.dropDatabase(dbName, true))
 	env.checkObjectStorageIsEmpty(t, r, "S3", "config-s3.yml")
+}
+
+// TestTablesBackupActions covers `tables` in system.backup_actions with the table engines and `sharded` of Replicated* tables,
+// https://github.com/Altinity/clickhouse-backup/issues/1688
+// The test node is the only shard of `cluster`, so every replicated table is non-sharded there, sharded=true needs macros
+// with different values on different servers.
+func TestTablesBackupActions(t *testing.T) {
+	env, r := NewTestEnvironment(t)
+	defer env.Cleanup(t, r)
+	env.connectWithWait(t, r, 0*time.Second, 1*time.Second, 1*time.Minute)
+
+	const dbName = "test_tables_actions_1688"
+	const backupName = "test_tables_actions_1688"
+	const configFile = "/etc/clickhouse-backup/config-s3.yml"
+	r.NoError(env.dropDatabase(dbName, true))
+	env.queryWithNoError(t, r, "CREATE DATABASE "+dbName)
+	env.queryWithNoError(t, r, "CREATE TABLE "+dbName+".replicated (id UInt64) ENGINE=ReplicatedMergeTree('/clickhouse/tables/{cluster}/{shard}/"+dbName+"_replicated','{replica}') ORDER BY id")
+	env.queryWithNoError(t, r, "CREATE TABLE "+dbName+".local (id UInt64) ENGINE=MergeTree() ORDER BY id")
+	env.queryWithNoError(t, r, "CREATE VIEW "+dbName+".v AS SELECT id FROM "+dbName+".local")
+	for _, table := range []string{"replicated", "local"} {
+		env.queryWithNoError(t, r, fmt.Sprintf("INSERT INTO %s.%s SELECT number FROM numbers(10)", dbName, table))
+	}
+	env.DockerExecNoError(r, "clickhouse-backup", "clickhouse-backup", "-c", configFile, "create_remote", "--tables="+dbName+".*", backupName)
+
+	checkRows := func(result string) {
+		var info struct {
+			BackupName string                   `json:"backup_name"`
+			Tables     []map[string]interface{} `json:"tables"`
+		}
+		r.NoError(json.Unmarshal([]byte(result), &info), "tables result is not parseable: %s", result)
+		r.Equal(backupName, info.BackupName)
+		engines := map[string]interface{}{}
+		sharded := map[string]interface{}{}
+		for _, row := range info.Tables {
+			table, _ := row["table"].(string)
+			engines[table] = row["engine"]
+			if value, exists := row["sharded"]; exists {
+				sharded[table] = value
+			}
+		}
+		r.Equal(map[string]interface{}{"replicated": "ReplicatedMergeTree", "local": "MergeTree", "v": "View"}, engines, result)
+		r.Equal(map[string]interface{}{"replicated": false}, sharded, result)
+	}
+
+	// CLI, the same JSON as the `result` of system.backup_actions
+	out, err := env.DockerExecOut("clickhouse-backup", "bash", "-c", "clickhouse-backup -c "+configFile+" tables --remote-backup "+backupName+" --tables '"+dbName+".*' --format json 2>/dev/null")
+	r.NoError(err, "%s\nunexpected tables --remote-backup error: %v", out, err)
+	checkRows(out)
+
+	// a cluster which can't be resolved fails `tables` of a backup with Replicated* tables, other tables don't need it
+	out, err = env.DockerExecOut("clickhouse-backup", "bash", "-c", "CLICKHOUSE_SKIP_CHECK_NON_SHARDED_REPLICATED_TABLES_CLUSTER='{missing_macro_1688}' clickhouse-backup -c "+configFile+" tables --local-backup "+backupName+" --tables '"+dbName+".*' --format json")
+	r.Error(err, out)
+	r.Contains(out, "cluster '{missing_macro_1688}' from skip_check_non_sharded_replicated_tables_cluster not found in system.clusters")
+	out, err = env.DockerExecOut("clickhouse-backup", "bash", "-c", "CLICKHOUSE_SKIP_CHECK_NON_SHARDED_REPLICATED_TABLES_CLUSTER='{missing_macro_1688}' clickhouse-backup -c "+configFile+" tables --local-backup "+backupName+" --tables '"+dbName+".local' --format json 2>/dev/null")
+	r.NoError(err, out)
+	r.Contains(out, `"MergeTree"`)
+
+	// system.backup_actions, `tables` is synchronous, the INSERT returns when the result is ready
+	env.DockerExecNoError(r, "clickhouse-backup", "bash", "-ce", "pkill -f '[c]lickhouse-backup.*server' || true")
+	env.DockerExecBackgroundNoError(r, "clickhouse-backup", "bash", "-ce", "clickhouse-backup -c "+configFile+" server &>>/tmp/clickhouse-backup-tables-1688.log")
+	defer func() {
+		_ = env.DockerExec("clickhouse-backup", "bash", "-ce", "pkill -f '[c]lickhouse-backup.*server' || true")
+	}()
+	// ancient ClickHouse images ship neither wget nor curl, probe the API port with bash /dev/tcp
+	env.DockerExecNoError(r, "clickhouse-backup", "bash", "-c", "for i in $(seq 1 60); do (exec 3<>/dev/tcp/localhost/7171) 2>/dev/null && exit 0; sleep 1; done; tail -n 200 /tmp/clickhouse-backup-tables-1688.log; exit 1")
+	command := "tables --remote-backup=" + backupName + " --tables=" + dbName + ".*"
+	runClickHouseClientInsertSystemBackupActions(r, env, []string{command}, false)
+	var rows []struct {
+		Status string `ch:"status"`
+		Error  string `ch:"error"`
+		Result string `ch:"result"`
+	}
+	r.NoError(env.ch.Select(&rows, "SELECT status, error, result FROM system.backup_actions WHERE command=?", command))
+	r.Len(rows, 1)
+	r.Equal(status.SuccessStatus, rows[0].Status, rows[0].Error)
+	checkRows(rows[0].Result)
+
+	env.DockerExecNoError(r, "clickhouse-backup", "clickhouse-backup", "-c", configFile, "delete", "remote", backupName)
+	env.DockerExecNoError(r, "clickhouse-backup", "clickhouse-backup", "-c", configFile, "delete", "local", backupName)
+	r.NoError(env.dropDatabase(dbName, false))
 }

@@ -309,3 +309,50 @@ func TestBuildInfoResults(t *testing.T) {
 	assert.Equal(t, "200B", results[0].TotalSize)
 	assert.Equal(t, 4, results[0].TotalParts)
 }
+
+// https://github.com/Altinity/clickhouse-backup/issues/1688
+func TestTableEngineFromQuery(t *testing.T) {
+	cases := map[string]string{
+		"CREATE TABLE db.t (id UInt64) ENGINE = MergeTree ORDER BY id": "MergeTree",
+		"CREATE TABLE db.t UUID '00000000-0000-0000-0000-000000000001' (id UInt64) ENGINE=ReplicatedMergeTree('/clickhouse/tables/{shard}/{database}/{table}', '{replica}') ORDER BY id": "ReplicatedMergeTree",
+		"CREATE TABLE db.t (id UInt64) ENGINE = ReplicatedReplacingMergeTree ORDER BY id":                                                                                                "ReplicatedReplacingMergeTree",
+		"ATTACH TABLE db.t (id UInt64) ENGINE = Distributed('cluster', 'db', 't', rand())":                                                                                               "Distributed",
+		"CREATE TABLE db.t (s String DEFAULT 'x') ENGINE = Kafka SETTINGS kafka_broker_list = 'kafka:9092'":                                                                              "Kafka",
+		"CREATE MATERIALIZED VIEW db.mv ENGINE = MergeTree ORDER BY id AS SELECT id FROM db.t":                                                                                           "MaterializedView",
+		"CREATE MATERIALIZED VIEW db.mv TO db.dst AS SELECT id FROM db.t":                                                                                                                "MaterializedView",
+		"CREATE OR REPLACE VIEW db.v AS SELECT 1":                                                                                                                                        "View",
+		"CREATE LIVE VIEW db.lv AS SELECT 1":                                                                                                                                             "LiveView",
+		"CREATE WINDOW VIEW db.wv ENGINE = Memory AS SELECT 1":                                                                                                                           "WindowView",
+		"CREATE DICTIONARY db.d (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 't')) LAYOUT(FLAT()) LIFETIME(0)":                                                                     "Dictionary",
+		"CREATE TABLE db.t AS db.other":                                                                                                                                                  "",
+		"":                                                                                                                                                                               "",
+	}
+	for query, expected := range cases {
+		assert.Equal(t, expected, tableEngineFromQuery(query), query)
+	}
+}
+
+// sharded is absent for non replicated tables in JSON and empty in CSV
+func TestTableRowSharded(t *testing.T) {
+	sharded := false
+	rows := []TableRow{
+		{Database: "db1", Table: "replicated", Engine: "ReplicatedMergeTree", Sharded: &sharded, Disks: []string{}},
+		{Database: "db1", Table: "local", Engine: "MergeTree", Disks: []string{}},
+	}
+	data, err := json.Marshal(rows)
+	require.NoError(t, err)
+	var got []map[string]interface{}
+	require.NoError(t, json.Unmarshal(data, &got))
+	assert.Equal(t, "ReplicatedMergeTree", got[0]["engine"])
+	assert.Equal(t, false, got[0]["sharded"])
+	assert.Equal(t, "MergeTree", got[1]["engine"])
+	assert.NotContains(t, got[1], "sharded")
+
+	out, err := captureStdout(t, func() error { return printLiveTableRows(rows, "csv") })
+	require.NoError(t, err)
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	require.Len(t, lines, 3)
+	assert.True(t, strings.HasPrefix(lines[0], "database,table,engine,sharded,"), lines[0])
+	assert.True(t, strings.HasPrefix(lines[1], "db1,replicated,ReplicatedMergeTree,false,"), lines[1])
+	assert.True(t, strings.HasPrefix(lines[2], "db1,local,MergeTree,,"), lines[2])
+}
