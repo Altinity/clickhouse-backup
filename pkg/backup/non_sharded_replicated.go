@@ -112,13 +112,14 @@ func shardedMacrosWithSameValues(declared []string, used map[string]struct{}, ma
 // One query reads the host name and system.macros, so they come from the same replica, two cluster() queries can pick
 // different replicas of one shard, https://github.com/Altinity/clickhouse-backup/issues/1702
 // LEFT JOIN of a subquery runs on each replica and keeps a replica with empty system.macros as one row with an empty macro,
-// ifNull keeps the columns String when the profile sets join_use_nulls=1
+// ifNull keeps the columns String when the profile sets join_use_nulls=1,
+// explicit ALL and unqualified columns are required by ClickHouse 1.1.54394, which rejects `m.macro` and a JOIN without strictness
 func (b *Backuper) getShardMacros(ctx context.Context, cluster string) (shardMacros, error) {
 	var rows []shardMacroRow
 	query := fmt.Sprintf(
-		"SELECT hostName() AS host, ifNull(m.macro, '') AS macro, ifNull(m.substitution, '') AS substitution "+
+		"SELECT hostName() AS host, ifNull(macro, '') AS macro, ifNull(substitution, '') AS substitution "+
 			"FROM cluster(%s, system.one) AS o "+
-			"LEFT JOIN (SELECT toUInt8(0) AS dummy, macro, substitution FROM system.macros) AS m USING dummy",
+			"ALL LEFT JOIN (SELECT toUInt8(0) AS dummy, macro, substitution FROM system.macros) AS m USING dummy",
 		chQuote(cluster),
 	)
 	if err := b.ch.SelectContext(ctx, &rows, query); err != nil {
