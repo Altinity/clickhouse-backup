@@ -34,14 +34,14 @@ func TestBackupListReturnsWalkError(t *testing.T) {
 		},
 	}
 	bd := &BackupDestination{RemoteStorage: healthy}
-	backupList, err := bd.BackupList(ctx, true, "")
+	backupList, err := bd.BackupList(ctx, true, "", nil)
 	require.NoError(t, err)
 	require.Len(t, backupList, 2)
 
 	failing := &failingWalkStorage{memRemoteStorage: *healthy, walkErr: walkErr}
 	bd = &BackupDestination{RemoteStorage: failing}
 	for _, parseMetadata := range []bool{true, false} {
-		backupList, err = bd.BackupList(ctx, parseMetadata, "")
+		backupList, err = bd.BackupList(ctx, parseMetadata, "", nil)
 		require.ErrorIs(t, err, walkErr, "parseMetadata=%v", parseMetadata)
 		require.Nil(t, backupList)
 	}
@@ -55,17 +55,17 @@ func TestBackupListReturnsWalkError(t *testing.T) {
 	// fast path: metadata.json is absent, the prefix existence check fails
 	failing.files = map[string]string{}
 	bd = &BackupDestination{RemoteStorage: failing}
-	backupList, err = bd.BackupList(ctx, true, "absent_or_unknown")
+	backupList, err = bd.BackupList(ctx, true, "absent_or_unknown", nil)
 	require.ErrorIs(t, err, walkErr)
 	require.Nil(t, backupList)
 
 	// fast path: prefix check stops the walk via io.EOF, which is not an error
 	bd = &BackupDestination{RemoteStorage: &memRemoteStorage{files: map[string]string{"broken/shadow/part.tar": "x"}}}
-	backupList, err = bd.BackupList(ctx, true, "broken")
+	backupList, err = bd.BackupList(ctx, true, "broken", nil)
 	require.NoError(t, err)
 	require.Len(t, backupList, 1)
 	require.NotEmpty(t, backupList[0].Broken)
-	backupList, err = bd.BackupList(ctx, true, "absent")
+	backupList, err = bd.BackupList(ctx, true, "absent", nil)
 	require.NoError(t, err)
 	require.Empty(t, backupList)
 }

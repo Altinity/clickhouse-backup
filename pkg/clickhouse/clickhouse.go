@@ -1305,7 +1305,9 @@ func dropOrDetachQuery(table Table, query, onCluster string, ignoreDependencies 
 		dropQuery += " NO DELAY"
 	}
 	var settings []string
-	if ignoreDependencies {
+	if ignoreDependencies && version >= 21012000 {
+		// check_table_dependencies was introduced in 21.12; older servers reject
+		// it with "Unknown setting" (see restoreEmptyDatabase for the same gate).
 		settings = append(settings, "check_table_dependencies=0")
 	}
 	if liftSizeLimit {

@@ -38,6 +38,7 @@ func TestRegisterMetrics(t *testing.T) {
 		"clickhouse_backup_number_backups_local_expected",
 		"clickhouse_backup_in_progress_commands",
 		"clickhouse_backup_local_data_size",
+		"clickhouse_backup_number_cas_backups_remote",
 	}
 	r.NotEmpty(m.LastStatus)
 	for command := range m.LastStatus {
