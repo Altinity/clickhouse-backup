@@ -256,8 +256,12 @@ def tables_on_cluster(self):
         with Given("I create Replicated tables ON CLUSTER with one zookeeper path and with a sharded one"):
             ch1.query(f"CREATE TABLE default.tables_1688_global ON CLUSTER {CLUSTER} (id UInt64) "
                       f"ENGINE=ReplicatedMergeTree('/clickhouse/tables/{backup_name}_global', '{{replica}}') ORDER BY id")
-            ch1.query(f"CREATE TABLE default.tables_1688_sharded ON CLUSTER {CLUSTER} (id UInt64) "
-                      f"ENGINE=ReplicatedMergeTree('/clickhouse/tables/{backup_name}_{{shard2}}', '{{replica}}') ORDER BY id")
+            # not ON CLUSTER: before 24.5 BACKUP ON CLUSTER compares the parts of replicas by table_shared_id, which is
+            # the table UUID, one UUID on both shards makes it compare the different parts of the shards and fail with
+            # code 647, fixed by https://github.com/ClickHouse/ClickHouse/pull/57684
+            for node in (ch1, ch2):
+                node.query("CREATE TABLE default.tables_1688_sharded (id UInt64) "
+                           f"ENGINE=ReplicatedMergeTree('/clickhouse/tables/{backup_name}_{{shard2}}', '{{replica}}') ORDER BY id")
             ch1.query("INSERT INTO default.tables_1688_global SELECT number FROM numbers(10)")
             ch2.query("SYSTEM SYNC REPLICA default.tables_1688_global")
             ch1.query("INSERT INTO default.tables_1688_sharded SELECT number FROM numbers(10)")
