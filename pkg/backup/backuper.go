@@ -63,6 +63,8 @@ type Backuper struct {
 	DryRun bool
 	// DryRunResult holds the report produced when DryRun is set, so REST API handlers can read it after the command returns
 	DryRunResult *DryRunReport
+	// tablesWarnings - warnings of `tables` about a backup, started from the API they go to the error column of the status row, see issues/1688
+	tablesWarnings []string
 	// EmbeddedOnClusterWorker - run only the node local part of an embedded BACKUP/RESTORE ON CLUSTER, see issues/928
 	EmbeddedOnClusterWorker bool
 	// skipEmbeddedClusterFanOut - create_remote/restore_remote drive the worker nodes themselves, the inner create/restore must not
@@ -125,6 +127,19 @@ func (b *Backuper) Classify(err error) retrier.Action {
 	}
 	log.Warn().Err(err).Msgf("Will wait near %s and retry", common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter))
 	return retrier.Retry
+}
+
+// errWithContext wraps err with the context error when ctx is already done, a sibling goroutine failure cancels
+// the errgroup context and the in-flight request then fails with an error which doesn't wrap context.Canceled,
+// e.g. MinIO 499 ClientDisconnected, Classify would log a misleading "Will wait near ... and retry" for it
+func errWithContext(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+		return fmt.Errorf("%w: %w", ctxErr, err)
+	}
+	return err
 }
 
 // postUploadStatClassifier retries object-not-found on the stat of an object this process has just

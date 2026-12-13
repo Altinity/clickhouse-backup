@@ -1148,10 +1148,7 @@ func (b *Backuper) downloadTableData(ctx context.Context, remoteBackup metadata.
 					var downloadErr error
 					err := retry.RunCtx(dataCtx, func(dataCtx context.Context) error {
 						downloadedBytes, downloadErr = b.dst.DownloadCompressedStream(dataCtx, tableRemoteFile, tableLocalDir, b.cfg.General.DownloadMaxBytesPerSecond)
-						if downloadErr != nil {
-							return downloadErr
-						}
-						return nil
+						return errWithContext(dataCtx, downloadErr)
 					})
 					if err != nil {
 						if b.cfg.General.AllowMissingFilesOnDownload && storage.IsNotFoundErr(err) {

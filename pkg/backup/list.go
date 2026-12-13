@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/csv"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -571,9 +573,13 @@ func (b *Backuper) GetTables(ctx context.Context, tablePattern string) ([]clickh
 
 // TableRow is the output projection used by the `tables` command for non-text formats.
 // Disks is exposed as a structured list in JSON/YAML and as a comma-joined string in CSV/TSV.
+// Sharded is set only for Replicated* tables of a backup: false when the zookeeper path resolves to one value on every shard
+// of skip_check_non_sharded_replicated_tables_cluster, see https://github.com/Altinity/clickhouse-backup/issues/1688
 type TableRow struct {
 	Database   string         `json:"database" yaml:"database" csv:"database"`
 	Table      string         `json:"table" yaml:"table" csv:"table"`
+	Engine     string         `json:"engine" yaml:"engine" csv:"engine"`
+	Sharded    *bool          `json:"sharded,omitempty" yaml:"sharded,omitempty" csv:"sharded"`
 	TotalBytes uint64         `json:"total_bytes" yaml:"total_bytes" csv:"total_bytes"`
 	Size       string         `json:"size" yaml:"size" csv:"size"`
 	Parts      int            `json:"parts" yaml:"parts" csv:"parts"`
@@ -646,8 +652,11 @@ type tableSection struct {
 //
 // Against `--local-backup`/`--remote-backup`, partition_id is derived from each part's name
 // (the `_`-delimited prefix, same convention as filesystemhelper.IsPartInPartition).
-func (b *Backuper) PrintTables(printAll bool, tablePattern, remoteBackup, localBackup, format string, listParts, listPartitions bool) error {
-	ctx, cancel, _ := status.Current.GetContextWithCancel(status.NotFromAPI)
+//
+// Started from the API (`commandId` != status.NotFromAPI), `tables` doesn't print anything, it stores the `--format=json`
+// output in the result of its status row, visible in system.backup_actions, https://github.com/Altinity/clickhouse-backup/issues/1688
+func (b *Backuper) PrintTables(printAll bool, tablePattern, remoteBackup, localBackup, format string, listParts, listPartitions bool, commandId int) error {
+	ctx, cancel, _ := status.Current.GetContextWithCancel(commandId)
 	defer cancel()
 	if err := b.ch.Connect(); err != nil {
 		return errors.Wrap(err, "can't connect to clickhouse")
@@ -661,6 +670,9 @@ func (b *Backuper) PrintTables(printAll bool, tablePattern, remoteBackup, localB
 		}
 		if !printAll {
 			rows = filterSkippedRows(rows)
+		}
+		if commandId != status.NotFromAPI {
+			return setTablesResult(commandId, rows)
 		}
 		return printLiveTableRows(rows, format)
 	}
@@ -696,7 +708,29 @@ func (b *Backuper) PrintTables(printAll bool, tablePattern, remoteBackup, localB
 			Rows:         rows,
 		})
 	}
+	if commandId != status.NotFromAPI {
+		for i := range sections {
+			sortTableRows(sections[i].Rows)
+		}
+		// warnings don't fail `tables`, a partially downloaded backup is still listed, the client reads them from the error column
+		status.Current.SetError(commandId, strings.Join(b.tablesWarnings, "\n"))
+		results := buildInfoResults(sections)
+		if len(results) == 1 {
+			return setTablesResult(commandId, results[0])
+		}
+		return setTablesResult(commandId, results)
+	}
 	return printBackupSections(sections, format)
+}
+
+// setTablesResult stores the JSON of `tables` in the result of its status row
+func setTablesResult(commandId int, result interface{}) error {
+	data, err := json.Marshal(result)
+	if err != nil {
+		return errors.Wrap(err, "setTablesResult json.Marshal")
+	}
+	status.Current.SetResult(commandId, string(data))
+	return nil
 }
 
 // GetTableRowsForLocalBackup returns per-table rows (db, table, size, parts, disks, skip)
@@ -787,6 +821,7 @@ func (b *Backuper) collectTablesFromLive(ctx context.Context, tablePattern strin
 		row := TableRow{
 			Database:   table.Database,
 			Table:      table.Name,
+			Engine:     table.Engine,
 			TotalBytes: table.TotalBytes,
 			Size:       utils.FormatBytes(table.TotalBytes),
 			Disks:      tableDisks,
@@ -882,25 +917,39 @@ func (b *Backuper) collectTablesFromLocalBackup(ctx context.Context, backupName,
 	}
 	filtered := filterBackupTablesByPattern(localBackup.Tables, tablePattern)
 	if len(filtered) == 0 && tablePattern != "" {
-		log.Warn().Msgf("no tables matching pattern '%s' found in local backup '%s'", tablePattern, backupName)
+		b.tablesWarning(fmt.Sprintf("no tables matching pattern '%s' found in local backup '%s'", tablePattern, backupName))
 	}
-	rows := make([]TableRow, 0, len(filtered))
-	metadataPath := path.Join(b.DefaultDataPath, "backup", backupName, "metadata")
-	for _, t := range filtered {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
+	// an embedded backup is stored where download puts it, https://github.com/Altinity/clickhouse-backup/issues/1671
+	backupDir := path.Join(b.DefaultDataPath, "backup", backupName)
+	if b.setEmbeddedBackupDataPathByTags(localBackup.Tags, disks) {
+		backupDir = path.Join(b.EmbeddedBackupDataPath, backupName)
+	}
+	prefixes := []string{""}
+	if localBackup.EmbeddedCluster() != "" {
+		if prefixes, err = localEmbeddedClusterPrefixes(backupDir); err != nil {
+			return nil, errors.Wrap(err, "collectTablesFromLocalBackup")
 		}
-		tableName := fmt.Sprintf("%s.%s", t.Database, t.Table)
-		tmFile := path.Join(metadataPath, common.TablePathEncode(t.Database), fmt.Sprintf("%s.json", common.TablePathEncode(t.Table)))
+		if len(prefixes) == 0 {
+			b.tablesWarning(fmt.Sprintf("no shards/N/replicas/M found in local embedded ON CLUSTER backup '%s'", backupName))
+		}
+	}
+	readTableMetadata := func(prefix string, t metadata.TableTitle) (*metadata.TableMetadata, error, error) {
+		tmFile := path.Join(backupDir, prefix, "metadata", common.TablePathEncode(t.Database), fmt.Sprintf("%s.json", common.TablePathEncode(t.Table)))
 		var tm metadata.TableMetadata
 		if _, err := tm.Load(tmFile); err != nil {
-			log.Warn().Str("table", tableName).Err(err).Msg("can't load table metadata, skipping size/parts")
-			rows = append(rows, TableRow{Database: t.Database, Table: t.Table, Disks: []string{}, Skip: b.shouldSkipByTableName(tableName) || IsInformationSchema(t.Database)})
-			continue
+			return nil, errors.Wrap(err, "can't load table metadata, skipping size/parts"), nil
 		}
-		rows = append(rows, b.tableRowFromMetadata(t, &tm, listParts, listPartitions))
+		return &tm, nil, nil
+	}
+	var readManifest func() (io.ReadCloser, error)
+	if localBackup.EmbeddedCluster() != "" {
+		readManifest = func() (io.ReadCloser, error) {
+			return os.Open(path.Join(backupDir, embeddedManifestFileName))
+		}
+	}
+	rows, err := b.collectTablesFromBackupMetadata(ctx, filtered, prefixes, listParts, listPartitions, readTableMetadata, readManifest)
+	if err != nil {
+		return nil, errors.Wrap(err, "collectTablesFromLocalBackup")
 	}
 	return rows, nil
 }
@@ -947,39 +996,323 @@ func (b *Backuper) collectTablesFromRemoteBackup(ctx context.Context, backupName
 
 	filtered := filterBackupTablesByPattern(remoteBackupMeta.Tables, tablePattern)
 	if len(filtered) == 0 && tablePattern != "" {
-		log.Warn().Msgf("no tables matching pattern '%s' found in remote backup '%s'", tablePattern, backupName)
+		b.tablesWarning(fmt.Sprintf("no tables matching pattern '%s' found in remote backup '%s'", tablePattern, backupName))
 	}
-	rows := make([]TableRow, 0, len(filtered))
-	for _, t := range filtered {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
+	prefixes := []string{""}
+	if remoteBackupMeta.EmbeddedCluster() != "" {
+		if prefixes, err = b.remoteEmbeddedClusterPrefixes(ctx, backupName); err != nil {
+			return nil, errors.Wrap(err, "collectTablesFromRemoteBackup")
 		}
-		tableName := fmt.Sprintf("%s.%s", t.Database, t.Table)
-		tmPath := path.Join(backupName, "metadata", common.TablePathEncode(t.Database), fmt.Sprintf("%s.json", common.TablePathEncode(t.Table)))
+		if len(prefixes) == 0 {
+			b.tablesWarning(fmt.Sprintf("no shards/N/replicas/M found in remote embedded ON CLUSTER backup '%s'", backupName))
+		}
+	}
+	readTableMetadata := func(prefix string, t metadata.TableTitle) (*metadata.TableMetadata, error, error) {
+		tmPath := remoteTableMetadataJSON(backupName, prefix, t.Database, t.Table)
 		tmReader, err := b.dst.GetFileReader(ctx, tmPath)
 		if err != nil {
-			log.Warn().Str("table", tableName).Err(err).Msg("can't read remote table metadata, skipping size/parts")
-			rows = append(rows, TableRow{Database: t.Database, Table: t.Table, Disks: []string{}, Skip: b.shouldSkipByTableName(tableName) || IsInformationSchema(t.Database)})
-			continue
+			return nil, errors.Wrap(err, "can't read remote table metadata, skipping size/parts"), nil
 		}
 		data, readErr := io.ReadAll(tmReader)
 		if closeErr := tmReader.Close(); closeErr != nil {
 			log.Warn().Err(closeErr).Str("path", tmPath).Msg("can't close reader")
 		}
 		if readErr != nil {
-			return nil, errors.Wrapf(readErr, "io.ReadAll(%s)", tmPath)
+			return nil, nil, errors.Wrapf(readErr, "io.ReadAll(%s)", tmPath)
 		}
 		var tm metadata.TableMetadata
 		if jsonErr := json.Unmarshal(data, &tm); jsonErr != nil {
-			log.Warn().Str("table", tableName).Err(jsonErr).Msg("can't unmarshal remote table metadata, skipping size/parts")
-			rows = append(rows, TableRow{Database: t.Database, Table: t.Table, Disks: []string{}, Skip: b.shouldSkipByTableName(tableName) || IsInformationSchema(t.Database)})
-			continue
+			return nil, errors.Wrap(jsonErr, "can't unmarshal remote table metadata, skipping size/parts"), nil
 		}
-		rows = append(rows, b.tableRowFromMetadata(t, &tm, listParts, listPartitions))
+		return &tm, nil, nil
+	}
+	var readManifest func() (io.ReadCloser, error)
+	if remoteBackupMeta.EmbeddedCluster() != "" {
+		readManifest = func() (io.ReadCloser, error) {
+			return b.remoteEmbeddedManifestReader(ctx, backupName)
+		}
+	}
+	rows, err := b.collectTablesFromBackupMetadata(ctx, filtered, prefixes, listParts, listPartitions, readTableMetadata, readManifest)
+	if err != nil {
+		return nil, errors.Wrap(err, "collectTablesFromRemoteBackup")
 	}
 	return rows, nil
+}
+
+// collectTablesFromBackupMetadata reads the metadata of each table from the first prefix of the backup where it exists,
+// "" for the flat layout, shards/N/replicas/M of every node for an embedded ON CLUSTER backup.
+// readTableMetadata returns a warning when the metadata of the table can't be read under one prefix, e.g. a partially
+// downloaded backup, the table is listed anyway, and an error when `tables` shall fail.
+// readManifest is set for an embedded ON CLUSTER backup, the parts and sizes of its per node metadata come from the listing
+// of physical files, which BACKUP ON CLUSTER stores only once for all replicas and even for different tables with the same
+// content, so they are replaced with the logical parts of the .backup manifest, see applyEmbeddedClusterManifest
+func (b *Backuper) collectTablesFromBackupMetadata(ctx context.Context, filtered []metadata.TableTitle, prefixes []string, listParts, listPartitions bool, readTableMetadata func(prefix string, t metadata.TableTitle) (*metadata.TableMetadata, error, error), readManifest func() (io.ReadCloser, error)) ([]TableRow, error) {
+	rows := make([]TableRow, 0, len(filtered))
+	tables := make(ListOfTables, 0, len(filtered))
+	for _, t := range filtered {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		default:
+		}
+		var tm *metadata.TableMetadata
+		for _, prefix := range prefixes {
+			prefixTM, warning, err := readTableMetadata(prefix, t)
+			if err != nil {
+				return nil, err
+			}
+			if warning != nil {
+				location := fmt.Sprintf("%s.%s", t.Database, t.Table)
+				if prefix != "" {
+					location += " (" + prefix + ")"
+				}
+				b.tablesWarning(fmt.Sprintf("%s: %v", location, warning))
+				continue
+			}
+			tm = prefixTM
+			break
+		}
+		if tm == nil {
+			rows = append(rows, b.tableRowWithoutMetadata(t))
+			continue
+		}
+		tables = append(tables, tm)
+		rows = append(rows, b.tableRowFromMetadata(t, tm, listParts, listPartitions))
+	}
+	if err := b.setReplicatedRowsSharded(ctx, rows, tables); err != nil {
+		return nil, err
+	}
+	if readManifest != nil && len(tables) > 0 {
+		if err := b.applyEmbeddedClusterManifest(rows, tables, listParts, listPartitions, readManifest); err != nil {
+			return nil, err
+		}
+	}
+	return rows, nil
+}
+
+// embeddedManifestPartFileRE matches a file of a part in the .backup manifest of an ON CLUSTER backup,
+// shards/<shard>/replicas/<replica>/data/<database>/<table>/<part>/<file>
+var embeddedManifestPartFileRE = regexp.MustCompile(`^shards/([^/]+)/replicas/([^/]+)/data/([^/]+)/([^/]+)/([^/]+)/`)
+
+// embeddedClusterPart is one part of a table in the folder of one node of an ON CLUSTER backup
+type embeddedClusterPart struct {
+	shard, replica, part string
+}
+
+// readEmbeddedClusterParts returns the logical size of every part of every node from the .backup manifest,
+// the key is "<database>/<table>" encoded as in the backup paths, only tableDirs are kept.
+// <size> is the logical size, a file stored once for several replicas or tables is listed under each of them
+func readEmbeddedClusterParts(r io.Reader, tableDirs map[string]struct{}) (map[string]map[embeddedClusterPart]uint64, error) {
+	result := map[string]map[embeddedClusterPart]uint64{}
+	decoder := xml.NewDecoder(r)
+	for {
+		token, err := decoder.Token()
+		if err == io.EOF {
+			return result, nil
+		}
+		if err != nil {
+			return nil, errors.WithStack(err)
+		}
+		start, isStart := token.(xml.StartElement)
+		if !isStart || start.Name.Local != "file" {
+			continue
+		}
+		var file struct {
+			Name string `xml:"name"`
+			Size uint64 `xml:"size"`
+		}
+		if err = decoder.DecodeElement(&file, &start); err != nil {
+			return nil, errors.WithStack(err)
+		}
+		m := embeddedManifestPartFileRE.FindStringSubmatch(strings.TrimSpace(file.Name))
+		// mutations/ of MergeTree is next to the parts, restore skips it too, see MergeTreeData::restorePartsFromBackup
+		if m == nil || m[5] == "mutations" {
+			continue
+		}
+		tableDir := m[3] + "/" + m[4]
+		if _, isNeeded := tableDirs[tableDir]; !isNeeded {
+			continue
+		}
+		if result[tableDir] == nil {
+			result[tableDir] = map[embeddedClusterPart]uint64{}
+		}
+		result[tableDir][embeddedClusterPart{shard: m[1], replica: m[2], part: m[5]}] += file.Size
+	}
+}
+
+// embeddedClusterLogicalParts returns the parts of a table in an ON CLUSTER backup counted the way RESTORE ON CLUSTER
+// inserts them: BACKUP ON CLUSTER lists every part of a Replicated* table in the folders of all replicas of its zookeeper path
+// and one replica inserts it on restore, so a part is counted once per shard for a sharded table and once for the cluster
+// for a non-sharded one, see BackupCoordinationReplicatedTables, other engines have own data on every node.
+// sharded is nil for the tables which aren't Replicated*
+func embeddedClusterLogicalParts(nodeParts map[embeddedClusterPart]uint64, sharded *bool) []metadata.Part {
+	keys := make([]embeddedClusterPart, 0, len(nodeParts))
+	for p := range nodeParts {
+		keys = append(keys, p)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].shard != keys[j].shard {
+			return keys[i].shard < keys[j].shard
+		}
+		if keys[i].replica != keys[j].replica {
+			return keys[i].replica < keys[j].replica
+		}
+		return keys[i].part < keys[j].part
+	})
+	seen := map[embeddedClusterPart]struct{}{}
+	parts := make([]metadata.Part, 0, len(keys))
+	for _, p := range keys {
+		logical := p
+		if sharded != nil {
+			logical.replica = ""
+			if !*sharded {
+				logical.shard = ""
+			}
+		}
+		if _, isSeen := seen[logical]; isSeen {
+			continue
+		}
+		seen[logical] = struct{}{}
+		parts = append(parts, metadata.Part{Name: p.part, Size: nodeParts[p]})
+	}
+	return parts
+}
+
+// applyEmbeddedClusterManifest replaces the parts and sizes of the tables of an embedded ON CLUSTER backup with the logical
+// parts from the .backup manifest, when it can't be read the rows are listed without parts and sizes and a warning
+func (b *Backuper) applyEmbeddedClusterManifest(rows []TableRow, tables ListOfTables, listParts, listPartitions bool, readManifest func() (io.ReadCloser, error)) error {
+	tableDirs := make(map[string]struct{}, len(tables))
+	for _, tm := range tables {
+		tableDirs[common.TablePathEncode(tm.Database)+"/"+common.TablePathEncode(tm.Table)] = struct{}{}
+	}
+	var manifestParts map[string]map[embeddedClusterPart]uint64
+	reader, err := readManifest()
+	if err == nil {
+		manifestParts, err = readEmbeddedClusterParts(reader, tableDirs)
+		if closeErr := reader.Close(); closeErr != nil {
+			log.Warn().Err(closeErr).Msgf("can't close %s", embeddedManifestFileName)
+		}
+	}
+	if err != nil {
+		b.tablesWarning(fmt.Sprintf("can't read %s of embedded ON CLUSTER backup, skipping size/parts: %v", embeddedManifestFileName, err))
+	}
+	byTitle := make(map[metadata.TableTitle]*metadata.TableMetadata, len(tables))
+	for _, tm := range tables {
+		byTitle[metadata.TableTitle{Database: tm.Database, Table: tm.Table}] = tm
+	}
+	for i := range rows {
+		tm, exists := byTitle[metadata.TableTitle{Database: rows[i].Database, Table: rows[i].Table}]
+		if !exists {
+			continue
+		}
+		// every node of the backup has one disk in its parts, the embedded backup disk or "default" for BACKUP to URL
+		disk := "default"
+		for d := range tm.Parts {
+			disk = d
+		}
+		parts := embeddedClusterLogicalParts(manifestParts[common.TablePathEncode(tm.Database)+"/"+common.TablePathEncode(tm.Table)], rows[i].Sharded)
+		totalBytes := uint64(0)
+		for _, p := range parts {
+			totalBytes += p.Size
+		}
+		tm.Parts = map[string][]metadata.Part{}
+		tm.Size = map[string]int64{}
+		tm.TotalBytes = 0
+		if len(parts) > 0 {
+			tm.Parts[disk] = parts
+			tm.Size[disk] = int64(totalBytes)
+			tm.TotalBytes = totalBytes
+		}
+		sharded := rows[i].Sharded
+		rows[i] = b.tableRowFromMetadata(metadata.TableTitle{Database: rows[i].Database, Table: rows[i].Table}, tm, listParts, listPartitions)
+		rows[i].Sharded = sharded
+	}
+	return nil
+}
+
+// remoteEmbeddedManifestReader opens the .backup manifest of a remote embedded backup, it is next to metadata.json when
+// the backup was uploaded from embedded_backup_disk and under object_disk_path when BACKUP wrote it to the remote storage
+func (b *Backuper) remoteEmbeddedManifestReader(ctx context.Context, backupName string) (io.ReadCloser, error) {
+	reader, err := b.dst.GetFileReader(ctx, path.Join(backupName, embeddedManifestFileName))
+	if err == nil || !storage.IsNotFoundErr(err) {
+		return reader, err
+	}
+	objectDiskPath, objectDiskErr := b.getObjectDiskPath()
+	if objectDiskErr != nil {
+		return nil, err
+	}
+	return b.dst.GetFileReaderAbsolute(ctx, path.Join(objectDiskPath, backupName, embeddedManifestFileName))
+}
+
+// localEmbeddedClusterPrefixes returns shards/N/replicas/M of every node found in a local embedded ON CLUSTER backup
+func localEmbeddedClusterPrefixes(backupDir string) ([]string, error) {
+	dirs, err := filepath.Glob(path.Join(backupDir, "shards", "*", "replicas", "*"))
+	if err != nil {
+		return nil, errors.Wrapf(err, "can't list shards/N/replicas/M in %s", backupDir)
+	}
+	prefixes := make([]string, 0, len(dirs))
+	for _, dir := range dirs {
+		prefix, err := filepath.Rel(backupDir, dir)
+		if err != nil {
+			return nil, errors.Wrapf(err, "filepath.Rel(%s, %s)", backupDir, dir)
+		}
+		prefixes = append(prefixes, filepath.ToSlash(prefix))
+	}
+	return prefixes, nil
+}
+
+// remoteEmbeddedClusterPrefixes returns shards/N/replicas/M of every node of a remote embedded ON CLUSTER backup
+func (b *Backuper) remoteEmbeddedClusterPrefixes(ctx context.Context, backupName string) ([]string, error) {
+	shards, err := b.remoteSubDirs(ctx, path.Join(backupName, "shards"))
+	if err != nil {
+		return nil, err
+	}
+	var prefixes []string
+	for _, shard := range shards {
+		replicas, err := b.remoteSubDirs(ctx, path.Join(backupName, "shards", shard, "replicas"))
+		if err != nil {
+			return nil, err
+		}
+		for _, replica := range replicas {
+			prefixes = append(prefixes, path.Join("shards", shard, "replicas", replica))
+		}
+	}
+	return prefixes, nil
+}
+
+// remoteSubDirs returns the sorted names of the direct children of a remote directory
+func (b *Backuper) remoteSubDirs(ctx context.Context, dir string) ([]string, error) {
+	seen := map[string]struct{}{}
+	err := b.dst.Walk(ctx, dir+"/", false, func(_ context.Context, f storage.RemoteFile) error {
+		// non-recursive Walk emits names that may have a leading "/" (S3) and/or trailing "/" (CommonPrefix)
+		name := strings.Trim(f.Name(), "/")
+		if name != "" && !strings.Contains(name, "/") {
+			seen[name] = struct{}{}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, errors.Wrapf(err, "can't list %s", dir)
+	}
+	names := make([]string, 0, len(seen))
+	for name := range seen {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// tablesWarning logs a warning of `tables` and keeps it for the error column of the status row
+func (b *Backuper) tablesWarning(msg string) {
+	log.Warn().Msg(msg)
+	b.tablesWarnings = append(b.tablesWarnings, msg)
+}
+
+// tableRowWithoutMetadata is the row of a backup table whose metadata can't be read, e.g. a partially downloaded backup,
+// the table is still listed, without size, parts and engine
+func (b *Backuper) tableRowWithoutMetadata(t metadata.TableTitle) TableRow {
+	tableName := fmt.Sprintf("%s.%s", t.Database, t.Table)
+	return TableRow{Database: t.Database, Table: t.Table, Engine: "unknown", Disks: []string{}, Skip: b.shouldSkipByTableName(tableName) || IsInformationSchema(t.Database)}
 }
 
 // tableRowFromMetadata builds a TableRow from a backup's TableMetadata. listParts/listPartitions
@@ -1001,6 +1334,7 @@ func (b *Backuper) tableRowFromMetadata(t metadata.TableTitle, tm *metadata.Tabl
 	row := TableRow{
 		Database:   t.Database,
 		Table:      t.Table,
+		Engine:     tableEngineFromQuery(tm.Query),
 		TotalBytes: tm.TotalBytes,
 		Size:       utils.FormatBytes(tm.TotalBytes),
 		Parts:      partCount,
@@ -1015,6 +1349,32 @@ func (b *Backuper) tableRowFromMetadata(t metadata.TableTitle, tm *metadata.Tabl
 		row.Partitions = partitionsFromMetadata(tm)
 	}
 	return row
+}
+
+// createViewKindRE matches the CREATE/ATTACH statement of objects without `ENGINE =` clause of their own,
+// a materialized view may have `ENGINE =` of its inner table, so the object kind is checked first
+var createViewKindRE = regexp.MustCompile(`(?is)^\s*(?:CREATE|ATTACH)\s+(?:OR\s+REPLACE\s+)?(?:TEMPORARY\s+)?(MATERIALIZED\s+VIEW|LIVE\s+VIEW|WINDOW\s+VIEW|VIEW|DICTIONARY)\b`)
+
+var tableEngineRE = regexp.MustCompile(`(?i)\bENGINE\s*=\s*(\w+)`)
+
+var createViewKindEngines = map[string]string{
+	"MATERIALIZED VIEW": "MaterializedView",
+	"LIVE VIEW":         "LiveView",
+	"WINDOW VIEW":       "WindowView",
+	"VIEW":              "View",
+	"DICTIONARY":        "Dictionary",
+}
+
+// tableEngineFromQuery returns the engine name of a backup table from its CREATE query, the same value as system.tables.engine,
+// "unknown" when the query has no engine, e.g. `CREATE TABLE t AS other_table`
+func tableEngineFromQuery(query string) string {
+	if m := createViewKindRE.FindStringSubmatch(query); m != nil {
+		return createViewKindEngines[strings.ToUpper(strings.Join(strings.Fields(m[1]), " "))]
+	}
+	if m := tableEngineRE.FindStringSubmatch(query); m != nil {
+		return m[1]
+	}
+	return "unknown"
 }
 
 // partsListFromMetadata lists every part stored in a backup's TableMetadata, deriving each
@@ -1090,6 +1450,25 @@ func sortTableRows(rows []TableRow) {
 	})
 }
 
+// textFlags renders the FLAGS column of the text format: skip or the backup type, and sharded/non-sharded
+// of Replicated* tables of a backup, https://github.com/Altinity/clickhouse-backup/issues/1688
+func textFlags(r TableRow) string {
+	var flags []string
+	if r.Skip {
+		flags = append(flags, "skip")
+	} else if r.BackupType != "" {
+		flags = append(flags, r.BackupType)
+	}
+	if r.Sharded != nil {
+		if *r.Sharded {
+			flags = append(flags, "sharded")
+		} else {
+			flags = append(flags, "non-sharded")
+		}
+	}
+	return strings.Join(flags, ",")
+}
+
 // printLiveTableRows renders rows from the live ClickHouse server (no backup header / TOTAL).
 func printLiveTableRows(rows []TableRow, format string) error {
 	switch format {
@@ -1130,11 +1509,7 @@ func printLiveTableRows(rows []TableRow, format string) error {
 	case "text", "":
 		w, flush := newStdoutTabWriter(2)
 		for _, r := range rows {
-			marker := r.BackupType
-			if r.Skip {
-				marker = "skip"
-			}
-			if _, err := fmt.Fprintf(w, "%s.%s\t%s\t%d\t%s\t%s\n", r.Database, r.Table, r.Size, r.Parts, r.DisksStr, marker); err != nil {
+			if _, err := fmt.Fprintf(w, "%s.%s\t%s\t%s\t%d\t%s\t%s\n", r.Database, r.Table, r.Engine, r.Size, r.Parts, r.DisksStr, textFlags(r)); err != nil {
 				log.Error().Msgf("printLiveTableRows Fprintf error: %v", err)
 			}
 			for _, p := range r.Partitions {
@@ -1278,29 +1653,25 @@ func renderTextSection(s tableSection) error {
 		}
 		return flush()
 	}
-	if _, err := fmt.Fprintln(w, "TABLE\tSIZE\tPARTS\tDISKS\tFLAGS"); err != nil {
+	if _, err := fmt.Fprintln(w, "TABLE\tENGINE\tSIZE\tPARTS\tDISKS\tFLAGS"); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintln(w, "-----\t----\t-----\t-----\t-----"); err != nil {
+	if _, err := fmt.Fprintln(w, "-----\t------\t----\t-----\t-----\t-----"); err != nil {
 		return err
 	}
 	var totalBytes uint64
 	var totalParts int
 	for _, r := range s.Rows {
-		marker := r.BackupType
-		if r.Skip {
-			marker = "skip"
-		}
-		if _, err := fmt.Fprintf(w, "%s.%s\t%s\t%d\t%s\t%s\n", r.Database, r.Table, r.Size, r.Parts, r.DisksStr, marker); err != nil {
+		if _, err := fmt.Fprintf(w, "%s.%s\t%s\t%s\t%d\t%s\t%s\n", r.Database, r.Table, r.Engine, r.Size, r.Parts, r.DisksStr, textFlags(r)); err != nil {
 			return err
 		}
 		totalBytes += r.TotalBytes
 		totalParts += r.Parts
 	}
-	if _, err := fmt.Fprintln(w, "-----\t----\t-----\t-----\t-----"); err != nil {
+	if _, err := fmt.Fprintln(w, "-----\t------\t----\t-----\t-----\t-----"); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(w, "TOTAL (%d tables)\t%s\t%d\t\t\n", len(s.Rows), utils.FormatBytes(totalBytes), totalParts); err != nil {
+	if _, err := fmt.Fprintf(w, "TOTAL (%d tables)\t\t%s\t%d\t\t\n", len(s.Rows), utils.FormatBytes(totalBytes), totalParts); err != nil {
 		return err
 	}
 	return flush()

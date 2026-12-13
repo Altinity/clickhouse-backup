@@ -237,6 +237,72 @@ def delete_local_on_cluster(self):
 
 @TestScenario
 @Requirements(
+    RQ_SRS_013_ClickHouse_BackupUtility_EmbeddedBackup_OnCluster_MetadataLayout("1.0"),
+)
+def tables_on_cluster(self):
+    """`tables` counts the parts of an embedded ON CLUSTER backup from the .backup manifest (#1688).
+
+    The part of a Replicated table with one zookeeper path on both shards is listed under both shards and counted once,
+    the parts of a table with the {shard2} macro in the zookeeper path are counted per shard. The part of shard 1 of
+    tables_1688_sharded has the same content as the part of tables_1688_global, ClickHouse stores it once under
+    tables_1688_global, so the physical folders of the nodes can't be used to count the parts.
+    """
+    ch1, ch2 = self.context.nodes
+    url = self.context.url
+    backup_name = f"{self.context.backup_name}_tables"
+    tables_pattern = "default.tables_1688_*"
+
+    try:
+        with Given("I create Replicated tables ON CLUSTER with one zookeeper path and with a sharded one"):
+            ch1.query(f"CREATE TABLE default.tables_1688_global ON CLUSTER {CLUSTER} (id UInt64) "
+                      f"ENGINE=ReplicatedMergeTree('/clickhouse/tables/{backup_name}_global', '{{replica}}') ORDER BY id")
+            # not ON CLUSTER: before 24.5 BACKUP ON CLUSTER compares the parts of replicas by table_shared_id, which is
+            # the table UUID, one UUID on both shards makes it compare the different parts of the shards and fail with
+            # code 647, fixed by https://github.com/ClickHouse/ClickHouse/pull/57684
+            for node in (ch1, ch2):
+                node.query("CREATE TABLE default.tables_1688_sharded (id UInt64) "
+                           f"ENGINE=ReplicatedMergeTree('/clickhouse/tables/{backup_name}_{{shard2}}', '{{replica}}') ORDER BY id")
+            ch1.query("INSERT INTO default.tables_1688_global SELECT number FROM numbers(10)")
+            ch2.query("SYSTEM SYNC REPLICA default.tables_1688_global")
+            ch1.query("INSERT INTO default.tables_1688_sharded SELECT number FROM numbers(10)")
+            ch2.query("INSERT INTO default.tables_1688_sharded SELECT number FROM numbers(10, 5)")
+
+        with And("I create an embedded ON CLUSTER backup of them"):
+            post_action(url=url, command=f"create_remote --tables={tables_pattern} {backup_name}")
+            row = wait_action(url=url, command=f"create_remote --tables={tables_pattern} {backup_name}")
+            assert row["status"] == "success", error(row)
+
+        with When("I list the tables of the remote backup through system.backup_actions"):
+            command = f"tables --remote-backup={backup_name} --tables={tables_pattern}"
+            ch1.query(f"INSERT INTO system.backup_actions(command) VALUES ('{command}')")
+            r = ch1.query(f"SELECT status, error, result FROM system.backup_actions WHERE command='{command}' "
+                          f"FORMAT JSONEachRow").output
+            action = json.loads(r.splitlines()[-1])
+
+        with Then("the command succeeds without warnings"):
+            assert action["status"] == "success", error(action)
+            assert action["error"] == "", error(action)
+
+        with And("engines, sharded and the logical parts of the cluster are reported"):
+            rows = {t["table"]: t for t in json.loads(action["result"])["tables"]}
+            assert rows["tables_1688_global"]["engine"] == "ReplicatedMergeTree", error(rows)
+            assert rows["tables_1688_global"]["sharded"] is False, error(rows)
+            assert rows["tables_1688_global"]["parts"] == 1, error(rows)
+            assert rows["tables_1688_sharded"]["engine"] == "ReplicatedMergeTree", error(rows)
+            assert rows["tables_1688_sharded"]["sharded"] is True, error(rows)
+            assert rows["tables_1688_sharded"]["parts"] == 2, error(rows)
+
+    finally:
+        with Finally("I remove the backup and the tables"):
+            self.context.backup.cmd(f"clickhouse-backup delete remote {backup_name}", exitcode=None)
+            self.context.backup.cmd(f"clickhouse-backup delete local {backup_name}", exitcode=None)
+            self.context.backup2.cmd(f"clickhouse-backup delete local {backup_name}", exitcode=None)
+            for table in ("tables_1688_global", "tables_1688_sharded"):
+                ch1.query(f"DROP TABLE IF EXISTS default.{table} ON CLUSTER {CLUSTER} SYNC", no_checks=True)
+
+
+@TestScenario
+@Requirements(
     RQ_SRS_013_ClickHouse_BackupUtility_EmbeddedBackup_OnCluster_Worker("1.0"),
     RQ_SRS_013_ClickHouse_BackupUtility_EmbeddedBackup_OnCluster_Requirements("1.0"),
 )
@@ -377,6 +443,8 @@ def embedded_on_cluster(self):
                     "use_embedded_backup_restore": True,
                     "use_embedded_backup_restore_cluster": CLUSTER,
                     "embedded_backup_disk": "",
+                    # `tables` resolves sharded of Replicated tables on this cluster, the {cluster} macro is `clus`
+                    "skip_check_non_sharded_replicated_tables_cluster": CLUSTER,
                 },
             })
 
@@ -386,7 +454,7 @@ def embedded_on_cluster(self):
             for node in (ch1, ch2):
                 wait_integration_tables(node=node)
 
-        for scenario in (create_remote_on_cluster, restore_remote_on_cluster, restore_remote_on_cluster_by_backup_tags, delete_local_on_cluster, worker_unavailable):
+        for scenario in (create_remote_on_cluster, restore_remote_on_cluster, restore_remote_on_cluster_by_backup_tags, delete_local_on_cluster, tables_on_cluster, worker_unavailable):
             Scenario(run=scenario)
 
     finally:

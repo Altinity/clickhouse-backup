@@ -243,3 +243,28 @@ func TestPopulateBackupShardField(t *testing.T) {
 		)
 	}
 }
+
+// a sibling goroutine failure cancels the errgroup context, the in-flight request then fails with an error which doesn't
+// wrap context.Canceled, e.g. MinIO 499 ClientDisconnected, it must not be classified as retryable
+func TestClassifyErrAfterContextCanceled(t *testing.T) {
+	b := NewBackuper(&config.Config{})
+	clientDisconnected := fmt.Errorf("S3 GetFileReaderWithLocalPath Download: %w", &smithyhttp.ResponseError{
+		Response: &smithyhttp.Response{Response: &http.Response{StatusCode: 499}},
+		Err:      &smithy.GenericAPIError{Code: "ClientDisconnected", Message: "Client disconnected before response was ready"},
+	})
+	if got := b.Classify(errWithContext(context.Background(), clientDisconnected)); got != retrier.Retry {
+		t.Fatalf("Classify with alive context = %v, expected %v", got, retrier.Retry)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := errWithContext(ctx, clientDisconnected)
+	if got := b.Classify(err); got != retrier.Fail {
+		t.Fatalf("Classify with canceled context = %v, expected %v", got, retrier.Fail)
+	}
+	if !errors.Is(err, clientDisconnected) {
+		t.Fatalf("errWithContext must keep the original error, got %v", err)
+	}
+	if errWithContext(ctx, nil) != nil {
+		t.Fatalf("errWithContext(ctx, nil) must be nil")
+	}
+}

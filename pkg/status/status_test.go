@@ -237,3 +237,16 @@ func TestStartFinishInUTC(t *testing.T) {
 		r.False(parsed.After(after), "%s is after %s, not written in UTC", value, after)
 	}
 }
+
+// SetError keeps a successful row successful, `tables` reports its warnings this way, issue 1688
+func TestSetErrorKeepsSuccessStatus(t *testing.T) {
+	r := require.New(t)
+	s := &AsyncStatus{}
+	commandId, _ := s.Start("tables --remote-backup=b")
+	s.SetError(commandId, "db.t: can't read remote table metadata")
+	s.Stop(commandId, nil)
+	rows := s.GetStatus(false, "tables", 0)
+	r.Len(rows, 1)
+	r.Equal(SuccessStatus, rows[0].Status)
+	r.Equal("db.t: can't read remote table metadata", rows[0].Error)
+}
