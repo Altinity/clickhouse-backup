@@ -57,6 +57,48 @@ func (b *Backuper) resumeExistingBackup(backupName, command string) error {
 	return nil
 }
 
+// removeExtractLeftovers removes the storage.ExtractTempDirPrefix directories which a killed download (SIGKILL, OOM)
+// left in the local backup, the deferred cleanup in DownloadCompressedStream can't run then. The directories are
+// created directly in the extraction target: shadow/<db>/<table>/<disk> per disk, access, configs, named_collections,
+// and <db>/<table> under the data dir of an embedded backup. Walking is depth limited to skip the part contents.
+func (b *Backuper) removeExtractLeftovers(backupName string) error {
+	roots := make(map[string]int)
+	for _, diskPath := range b.DiskToPathMap {
+		roots[path.Join(diskPath, "backup", backupName)] = 5
+		if b.isEmbedded {
+			roots[path.Join(diskPath, backupName, b.embeddedClusterPrefix, "data")] = 3
+		}
+	}
+	for root, maxDepth := range roots {
+		walkErr := filepath.WalkDir(root, func(filePath string, d os.DirEntry, err error) error {
+			if err != nil {
+				if os.IsNotExist(err) {
+					return nil
+				}
+				return err
+			}
+			if !d.IsDir() || filePath == root {
+				return nil
+			}
+			if strings.HasPrefix(d.Name(), storage.ExtractTempDirPrefix) {
+				log.Warn().Msgf("remove %s, left by an interrupted download", filePath)
+				if err = os.RemoveAll(filePath); err != nil {
+					return err
+				}
+				return filepath.SkipDir
+			}
+			if strings.Count(strings.TrimPrefix(filePath, root+string(filepath.Separator)), string(filepath.Separator))+1 >= maxDepth {
+				return filepath.SkipDir
+			}
+			return nil
+		})
+		if walkErr != nil {
+			return errors.Wrapf(walkErr, "can't remove %s* leftovers in %s", storage.ExtractTempDirPrefix, root)
+		}
+	}
+	return nil
+}
+
 func (b *Backuper) Download(backupName string, tablePattern string, partitions []string, schemaOnly, rbacOnly, configsOnly, namedCollectionsOnly, resume bool, hardlinkExistsFiles bool, backupVersion string, commandId int) error {
 	if pidCheckErr := pidlock.CheckAndCreatePidFile(backupName, "download"); pidCheckErr != nil {
 		return errors.Wrap(pidCheckErr, "CheckAndCreatePidFile")
@@ -130,11 +172,6 @@ func (b *Backuper) Download(backupName string, tablePattern string, partitions [
 	if err := b.initDisksPathsAndBackupDestination(ctx, disks, ""); err != nil {
 		return errors.Wrap(err, "initDisksPathsAndBackupDestination")
 	}
-	if !schemaOnly && !rbacOnly && !configsOnly && !namedCollectionsOnly {
-		if err := b.checkDisksConsistency(disks); err != nil {
-			return err
-		}
-	}
 	defer func() {
 		if err := b.dst.Close(ctx); err != nil {
 			log.Warn().Msgf("can't close BackupDestination error: %v", err)
@@ -146,12 +183,24 @@ func (b *Backuper) Download(backupName string, tablePattern string, partitions [
 		return err
 	}
 	defer backupManifest.Close()
+	isEmbeddedBackup := b.setEmbeddedBackupDataPathByTags(remoteBackup.Tags, disks)
+	if !schemaOnly && !rbacOnly && !configsOnly && !namedCollectionsOnly {
+		if err := b.checkDisksConsistency(disks, isEmbeddedBackup); err != nil {
+			return err
+		}
+	}
 
 	// report what would be downloaded before the first side effect, no local directories, no table
 	// metadata files, no resumable state, https://github.com/Altinity/clickhouse-backup/issues/1012
 	if b.DryRun {
 		return b.dryRunDownload(ctx, remoteBackup, disks, tablesForDownload, tablePattern, partitions, schemaOnly, rbacOnly, configsOnly, namedCollectionsOnly, hardlinkExistsFiles)
 	}
+	// the backup has no metadata.json until downloadEpilogue, https://github.com/Altinity/clickhouse-backup/issues/1634
+	unlockBackupDir, err := lockBackupDir(b.DefaultDataPath, backupName)
+	if err != nil {
+		return errors.Wrap(err, "lockBackupDir")
+	}
+	defer unlockBackupDir()
 
 	if !schemaOnly && !b.cfg.General.DownloadByPart && remoteBackup.RequiredBackup != "" {
 		// The recursive Download reuses this *Backuper and its initDisksPathsAndBackupDestination
@@ -324,6 +373,10 @@ func (b *Backuper) downloadTablesMetadata(ctx context.Context, backupName, comma
 		partitions = make([]string, 0)
 		localBackupDir = path.Join(b.EmbeddedBackupDataPath, backupName)
 	}
+	// runs under the backup pid lock before any download goroutine starts, so no extraction is in flight
+	if err = b.removeExtractLeftovers(backupName); err != nil {
+		return nil, err
+	}
 	err = os.MkdirAll(localBackupDir, 0750)
 	if err != nil && !resume {
 		return nil, errors.Wrap(err, "MkdirAll localBackupDir")
@@ -441,7 +494,8 @@ func (b *Backuper) downloadEpilogue(ctx context.Context, backupName string, remo
 		return err
 	}
 	for _, disk := range disks {
-		if disk.IsBackup {
+		// a regular backup writes nothing to embedded_backup_disk, https://github.com/Altinity/clickhouse-backup/issues/1653
+		if b.isEmbedded && disk.IsBackup {
 			if err = filesystemhelper.Chown(path.Join(disk.Path, backupName), b.ch, disks, true); err != nil {
 				return errors.Wrap(err, "Chown backup disk")
 			}
@@ -521,7 +575,7 @@ func (b *Backuper) saveLocalBackupMetadata(backupName string, backupMetadata met
 func (b *Backuper) reBalanceTablesMetadataIfDiskNotExists(tableMetadataAfterDownload ListOfTables, disks []clickhouse.Disk, remoteBackup storage.Backup) error {
 	var disksByStoragePolicyAndType map[string]map[string][]clickhouse.Disk
 	assignedParts := map[string]int{}
-	filterDisksByTypeAndStoragePolicies := func(disk string, diskType string, disks []clickhouse.Disk, remoteBackup storage.Backup, t metadata.TableMetadata) (string, []clickhouse.Disk, error) {
+	filterDisksByTypeAndStoragePolicies := func(disk string, diskTypeKey string, disks []clickhouse.Disk, remoteBackup storage.Backup, t metadata.TableMetadata) (string, []clickhouse.Disk, error) {
 		_, ok := remoteBackup.DiskTypes[disk]
 		if !ok {
 			return "", nil, errors.Errorf("disk: %s not found in disk_types section %#v in %s/metadata.json", disk, remoteBackup.DiskTypes, remoteBackup.BackupName)
@@ -530,20 +584,20 @@ func (b *Backuper) reBalanceTablesMetadataIfDiskNotExists(tableMetadataAfterDown
 		if len(disksByStoragePolicyAndType) == 0 {
 			disksByStoragePolicyAndType = b.splitDisksByTypeAndStoragePolicy(disks)
 		}
-		if _, isTypeExists := disksByStoragePolicyAndType[diskType]; !isTypeExists {
-			return "", nil, errors.Errorf("disk: %s, diskType: %s not found in system.disks, check `SELECT * FROM system.disks` and `SELECT * FROM system.storage_policies` on the destination server", disk, diskType)
+		if _, isTypeExists := disksByStoragePolicyAndType[diskTypeKey]; !isTypeExists {
+			return "", nil, errors.Errorf("disk: %s, diskType: %s not found in system.disks, check `SELECT * FROM system.disks` and `SELECT * FROM system.storage_policies` on the destination server", disk, diskTypeKey)
 		}
-		filteredDisks, isPolicyExists := disksByStoragePolicyAndType[diskType][storagePolicy]
+		filteredDisks, isPolicyExists := disksByStoragePolicyAndType[diskTypeKey][storagePolicy]
 		if !isPolicyExists || len(filteredDisks) == 0 {
-			return "", nil, errors.Errorf("storagePolicy: %s with diskType: %s not found in system.disks, check `SELECT * FROM system.storage_policies` and `SELECT * FROM system.disks` on the destination server", storagePolicy, diskType)
+			return "", nil, errors.Errorf("storagePolicy: %s with diskType: %s not found in system.disks, check `SELECT * FROM system.storage_policies` and `SELECT * FROM system.disks` on the destination server", storagePolicy, diskTypeKey)
 		}
 		return storagePolicy, filteredDisks, nil
 	}
 
-	updateDiskFreeSize := func(downloadDisk, diskType, storagePolicy string, newFreeSpace uint64) {
-		for dIdx := range disksByStoragePolicyAndType[diskType][storagePolicy] {
-			if disksByStoragePolicyAndType[diskType][storagePolicy][dIdx].Name == downloadDisk {
-				disksByStoragePolicyAndType[diskType][storagePolicy][dIdx].FreeSpace = newFreeSpace
+	updateDiskFreeSize := func(downloadDisk, diskTypeKey, storagePolicy string, newFreeSpace uint64) {
+		for dIdx := range disksByStoragePolicyAndType[diskTypeKey][storagePolicy] {
+			if disksByStoragePolicyAndType[diskTypeKey][storagePolicy][dIdx].Name == downloadDisk {
+				disksByStoragePolicyAndType[diskTypeKey][storagePolicy][dIdx].FreeSpace = newFreeSpace
 			}
 		}
 	}
@@ -581,7 +635,9 @@ func (b *Backuper) reBalanceTablesMetadataIfDiskNotExists(tableMetadataAfterDown
 			// enabling distribution across JBOD disks under the same storage policy
 			if _, diskExists := b.DiskToPathMap[disk]; (!diskExists || b.cfg.ClickHouse.ForceRebalance) && disk != b.cfg.ClickHouse.EmbeddedBackupDisk {
 				diskType := remoteBackup.DiskTypes[disk]
-				storagePolicy, filteredDisks, err := filterDisksByTypeAndStoragePolicies(disk, diskType, disks, remoteBackup, *t)
+				// encrypted parts are ciphertext, they can be placed only on an encrypted disk and vice versa
+				diskTypeKey := rebalanceDiskTypeKey(diskType, remoteBackup.DiskEncrypted[disk])
+				storagePolicy, filteredDisks, err := filterDisksByTypeAndStoragePolicies(disk, diskTypeKey, disks, remoteBackup, *t)
 				if err != nil {
 					return errors.Wrap(err, "filterDisksByTypeAndStoragePolicies")
 				}
@@ -615,7 +671,7 @@ func (b *Backuper) reBalanceTablesMetadataIfDiskNotExists(tableMetadataAfterDown
 					tableMetadataAfterDownload[i].Parts[disk][j].RebalancedDisk = downloadDisk
 					isRebalanced = true
 					if !isObjectDisk {
-						updateDiskFreeSize(downloadDisk, diskType, storagePolicy, newFreeSpace)
+						updateDiskFreeSize(downloadDisk, diskTypeKey, storagePolicy, newFreeSpace)
 					}
 					//re-balance file depend on part
 					if len(t.Files) > 0 {
@@ -1108,10 +1164,7 @@ func (b *Backuper) downloadTableData(ctx context.Context, remoteBackup metadata.
 					var downloadErr error
 					err := retry.RunCtx(dataCtx, func(dataCtx context.Context) error {
 						downloadedBytes, downloadErr = b.dst.DownloadCompressedStream(dataCtx, tableRemoteFile, tableLocalDir, b.cfg.General.DownloadMaxBytesPerSecond)
-						if downloadErr != nil {
-							return downloadErr
-						}
-						return nil
+						return errWithContext(dataCtx, downloadErr)
 					})
 					if err != nil {
 						if b.cfg.General.AllowMissingFilesOnDownload && storage.IsNotFoundErr(err) {
@@ -1665,9 +1718,13 @@ func (b *Backuper) findHardlinkablePartsByHash(ctx context.Context, tables ListO
 	if len(hashes) == 0 {
 		return result, nil
 	}
+	// system.parts reports the parts behind a cache disk under either name, see clickhouse.Disk.Aliases
 	knownDisks := make(common.EmptyMap, len(disks))
 	for _, d := range disks {
 		knownDisks[d.Name] = struct{}{}
+		for _, alias := range d.Aliases {
+			knownDisks[alias] = struct{}{}
+		}
 	}
 	const chunkSize = 1000
 	for chunkStart := 0; chunkStart < len(hashes); chunkStart += chunkSize {
@@ -1769,13 +1826,7 @@ func (b *Backuper) hardlinkFromLiveParts(rows []livePartRow, tolerateStale bool,
 		return candidates[i].Name < candidates[j].Name
 	})
 
-	var localDisk *clickhouse.Disk
-	for i := range disks {
-		if disks[i].Name == candidates[0].Disk {
-			localDisk = &disks[i]
-			break
-		}
-	}
+	localDisk := b.findDiskByName(disks, candidates[0].Disk)
 	if localDisk == nil {
 		return false, 0, errors.Errorf("disk %q from system.parts not found in disks=%v", candidates[0].Disk, disks)
 	}
@@ -1863,7 +1914,7 @@ func (b *Backuper) downloadDiffParts(ctx context.Context, remoteBackup metadata.
 	downloadDiffGroup, downloadDiffCtx := errgroup.WithContext(ctx)
 	downloadDiffGroup.SetLimit(b.downloadPartGroupLimit())
 	missing := &missingParts{}
-	diffRemoteFilesCache := map[string]*sync.Mutex{}
+	diffRemoteFilesCache := map[string]*diffRemoteFileDownload{}
 	diffRemoteFilesLock := &sync.Mutex{}
 	isRebalancedAfterHardLinks := false
 
@@ -1888,6 +1939,12 @@ func (b *Backuper) downloadDiffParts(ctx context.Context, remoteBackup metadata.
 	}
 	var requiredTable *metadata.TableMetadata
 	if hasRequiredParts {
+		// required parts are hardlinked from the required backup directory, https://github.com/Altinity/clickhouse-backup/issues/1634
+		unlockRequiredDir, lockErr := lockBackupDir(b.DefaultDataPath, requiredBackup.BackupName)
+		if lockErr != nil {
+			return 0, errors.Wrap(lockErr, "lockBackupDir")
+		}
+		defer unlockRequiredDir()
 		requiredTable, err = b.readRequiredTableMetadata(ctx, requiredBackup.BackupName, metadata.TableTitle{Database: table.Database, Table: table.Table})
 		if err != nil {
 			log.Warn().Msgf("readRequiredTableMetadata %s / %s.%s return error", requiredBackup.BackupName, table.Database, table.Table)
@@ -1986,12 +2043,18 @@ func (b *Backuper) downloadDiffParts(ctx context.Context, remoteBackup metadata.
 							return nil
 						}
 					}
-					tableRemoteFiles, findErr := b.findDiffBackupFilesRemote(downloadDiffCtx, remoteBackup, requiredBackup, requiredTable, table, diskForDownload, partForDownload)
+					tableRemoteFiles, findErr := b.findDiffBackupFilesRemote(downloadDiffCtx, remoteBackup, requiredBackup, requiredTable, table, disks, diskForDownload, partForDownload)
 					if findErr != nil {
 						return errors.Wrap(findErr, "findDiffBackupFilesRemote")
 					}
 					pathDiffBytes := int64(0)
 					for tableRemoteFile, tableLocalDir := range tableRemoteFiles {
+						// the part may come from a deeper backup of the required chain, its directory is locked until the part is hardlinked
+						unlockStagingDir, lockErr := lockBackupDir(b.DefaultDataPath, strings.SplitN(tableRemoteFile, "/", 2)[0])
+						if lockErr != nil {
+							return errors.Wrap(lockErr, "lockBackupDir")
+						}
+						defer unlockStagingDir()
 						fileDiffBytes, downloadErr := b.downloadDiffRemoteFile(downloadDiffCtx, diffRemoteFilesLock, diffRemoteFilesCache, tableRemoteFile, tableLocalDir)
 						if downloadErr != nil {
 							if b.skipMissingPart(downloadErr, missing, table, capturedDisk, partForDownload.Name, tableRemoteFile) {
@@ -2063,7 +2126,12 @@ func (b *Backuper) downloadDiffParts(ctx context.Context, remoteBackup metadata.
 	return downloadedDiffBytes, nil
 }
 
-func (b *Backuper) downloadDiffRemoteFile(ctx context.Context, diffRemoteFilesLock *sync.Mutex, diffRemoteFilesCache map[string]*sync.Mutex, tableRemoteFile string, tableLocalDir string) (int64, error) {
+type diffRemoteFileDownload struct {
+	done chan struct{}
+	err  error
+}
+
+func (b *Backuper) downloadDiffRemoteFile(ctx context.Context, diffRemoteFilesLock *sync.Mutex, diffRemoteFilesCache map[string]*diffRemoteFileDownload, tableRemoteFile string, tableLocalDir string) (downloadedBytes int64, resultErr error) {
 	if b.resume {
 		isProcessed, downloadedBytes, resumeErr := b.resumableState.IsAlreadyProcessed(tableRemoteFile)
 		if resumeErr != nil {
@@ -2074,48 +2142,54 @@ func (b *Backuper) downloadDiffRemoteFile(ctx context.Context, diffRemoteFilesLo
 		}
 	}
 	diffRemoteFilesLock.Lock()
-	namedLock, isCached := diffRemoteFilesCache[tableRemoteFile]
-	downloadedBytes := int64(0)
+	download, isCached := diffRemoteFilesCache[tableRemoteFile]
 	if isCached {
-		namedLock.Lock()
+		diffRemoteFilesLock.Unlock()
 		log.Debug().Msgf("wait download begin %s", tableRemoteFile)
-		diffRemoteFilesLock.Unlock()
-		namedLock.Unlock()
-		log.Debug().Msgf("wait download end %s", tableRemoteFile)
-	} else {
-		log.Debug().Msgf("start download from %s", tableRemoteFile)
-		namedLock = &sync.Mutex{}
-		diffRemoteFilesCache[tableRemoteFile] = namedLock
-		namedLock.Lock()
-		diffRemoteFilesLock.Unlock()
-		if path.Ext(tableRemoteFile) != "" {
-			retry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), b)
-			err := retry.RunCtx(ctx, func(ctx context.Context) error {
-				var downloadErr error
-				downloadedBytes, downloadErr = b.dst.DownloadCompressedStream(ctx, tableRemoteFile, tableLocalDir, b.cfg.General.DownloadMaxBytesPerSecond)
-				return downloadErr
-			})
-			if err != nil {
-				log.Warn().Msgf("DownloadCompressedStream %s -> %s return error: %v", tableRemoteFile, tableLocalDir, err)
-				return 0, errors.Wrap(err, "DownloadCompressedStream")
-			}
-		} else {
-			// remoteFile could be a directory
-			if pathSize, err := b.dst.DownloadPath(ctx, tableRemoteFile, tableLocalDir, b.cfg.General.RetriesOnFailure, b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter, b, b.cfg.General.DownloadMaxBytesPerSecond); err != nil {
-				log.Warn().Msgf("DownloadPath %s -> %s return error: %v", tableRemoteFile, tableLocalDir, err)
-				return 0, errors.Wrap(err, "DownloadPath")
-			} else {
-				atomic.AddInt64(&downloadedBytes, pathSize)
-			}
+		select {
+		case <-download.done:
+			log.Debug().Msgf("wait download end %s", tableRemoteFile)
+			return 0, download.err
+		case <-ctx.Done():
+			return 0, ctx.Err()
 		}
-		namedLock.Unlock()
-		if b.resume {
-			if err := b.resumableState.AppendToState(tableRemoteFile, downloadedBytes); err != nil {
-				return 0, errors.Wrap(err, "resumableState.AppendToState")
-			}
-		}
-		log.Debug().Str("tableRemoteFile", tableRemoteFile).Msgf("finish download")
 	}
+	download = &diffRemoteFileDownload{done: make(chan struct{})}
+	diffRemoteFilesCache[tableRemoteFile] = download
+	diffRemoteFilesLock.Unlock()
+	// Publish the result on every return path, including failed downloads and
+	// resume-state writes. Waiters must not mistake a failed download for success.
+	defer func() {
+		download.err = resultErr
+		close(download.done)
+	}()
+	log.Debug().Msgf("start download from %s", tableRemoteFile)
+	if path.Ext(tableRemoteFile) != "" {
+		retry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), b)
+		err := retry.RunCtx(ctx, func(ctx context.Context) error {
+			var downloadErr error
+			downloadedBytes, downloadErr = b.dst.DownloadCompressedStream(ctx, tableRemoteFile, tableLocalDir, b.cfg.General.DownloadMaxBytesPerSecond)
+			return downloadErr
+		})
+		if err != nil {
+			log.Warn().Msgf("DownloadCompressedStream %s -> %s return error: %v", tableRemoteFile, tableLocalDir, err)
+			return 0, errors.Wrap(err, "DownloadCompressedStream")
+		}
+	} else {
+		// remoteFile could be a directory
+		if pathSize, err := b.dst.DownloadPath(ctx, tableRemoteFile, tableLocalDir, b.cfg.General.RetriesOnFailure, b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter, b, b.cfg.General.DownloadMaxBytesPerSecond); err != nil {
+			log.Warn().Msgf("DownloadPath %s -> %s return error: %v", tableRemoteFile, tableLocalDir, err)
+			return 0, errors.Wrap(err, "DownloadPath")
+		} else {
+			atomic.AddInt64(&downloadedBytes, pathSize)
+		}
+	}
+	if b.resume {
+		if err := b.resumableState.AppendToState(tableRemoteFile, downloadedBytes); err != nil {
+			return 0, errors.Wrap(err, "resumableState.AppendToState")
+		}
+	}
+	log.Debug().Str("tableRemoteFile", tableRemoteFile).Msgf("finish download")
 	return downloadedBytes, nil
 }
 
@@ -2133,7 +2207,7 @@ func (b *Backuper) checkNewPath(newPath string, part metadata.Part) error {
 	return nil
 }
 
-func (b *Backuper) findDiffBackupFilesRemote(ctx context.Context, backup metadata.BackupMetadata, requiredBackup *metadata.BackupMetadata, requiredTable *metadata.TableMetadata, table metadata.TableMetadata, disk string, part metadata.Part) (map[string]string, error) {
+func (b *Backuper) findDiffBackupFilesRemote(ctx context.Context, backup metadata.BackupMetadata, requiredBackup *metadata.BackupMetadata, requiredTable *metadata.TableMetadata, table metadata.TableMetadata, disks []clickhouse.Disk, disk string, part metadata.Part) (map[string]string, error) {
 	log.Debug().Fields(map[string]interface{}{"database": table.Database, "table": table.Table, "part": part.Name, "logger": "findDiffBackupFilesRemote"}).Msg("start")
 	var err error
 	if requiredBackup == nil {
@@ -2151,7 +2225,7 @@ func (b *Backuper) findDiffBackupFilesRemote(ctx context.Context, backup metadat
 	}
 
 	// recursive find if part in RequiredBackup also Required
-	tableRemoteFiles, found, err := b.findDiffRecursive(ctx, requiredBackup, table, requiredTable, part, disk)
+	tableRemoteFiles, found, err := b.findDiffRecursive(ctx, requiredBackup, table, requiredTable, disks, part, disk)
 	if found {
 		return tableRemoteFiles, nil
 	}
@@ -2165,7 +2239,7 @@ func (b *Backuper) findDiffBackupFilesRemote(ctx context.Context, backup metadat
 
 	// try to find part on other disks
 	for requiredDisk := range requiredBackup.Disks {
-		if requiredDisk != disk {
+		if requiredDisk != disk && !b.isCrossDiskDownloadIncompatible(disks, requiredBackup, requiredDisk, disk) {
 			tableRemoteFiles, err, found = b.findDiffOnePart(ctx, requiredBackup, table, disk, requiredDisk, part)
 			if found {
 				return tableRemoteFiles, nil
@@ -2175,6 +2249,9 @@ func (b *Backuper) findDiffBackupFilesRemote(ctx context.Context, backup metadat
 	// find one or multiple big files, disk_X.tar files by part.Name
 	tableRemoteFiles = make(map[string]string)
 	for requiredDisk, requiredParts := range requiredTable.Parts {
+		if requiredDisk != disk && b.isCrossDiskDownloadIncompatible(disks, requiredBackup, requiredDisk, disk) {
+			continue
+		}
 		for _, requiredPart := range requiredParts {
 			if part.Name == requiredPart.Name {
 				localTableDir := path.Join(b.DiskToPathMap[disk], "backup", requiredBackup.BackupName, "shadow", common.TablePathEncode(table.Database), common.TablePathEncode(table.Table), disk)
@@ -2192,7 +2269,26 @@ func (b *Backuper) findDiffBackupFilesRemote(ctx context.Context, backup metadat
 	return nil, errors.Errorf("%s.%s %s not found on %s and all required backups sequence", table.Database, table.Table, part.Name, requiredBackup.BackupName)
 }
 
-func (b *Backuper) findDiffRecursive(ctx context.Context, requiredBackup *metadata.BackupMetadata, table metadata.TableMetadata, requiredTable *metadata.TableMetadata, part metadata.Part, disk string) (map[string]string, bool, error) {
+// isCrossDiskDownloadIncompatible - a part stored on requiredDisk of the required backup can't be downloaded
+// into disk when only one of them is a plain local disk, files differ: object metadata or ciphertext against
+// data files, see https://github.com/Altinity/clickhouse-backup/issues/1663. A required disk absent in
+// system.disks (rebalance) is described by the required backup disk_types, unknown type is not filtered
+func (b *Backuper) isCrossDiskDownloadIncompatible(disks []clickhouse.Disk, requiredBackup *metadata.BackupMetadata, requiredDisk, disk string) bool {
+	currentDisk := b.findDiskByName(disks, disk)
+	requiredDiskInfo := b.findDiskByName(disks, requiredDisk)
+	if requiredDiskInfo == nil && requiredBackup.DiskTypes[requiredDisk] != "" {
+		requiredDiskInfo = &clickhouse.Disk{Name: requiredDisk, Type: requiredBackup.DiskTypes[requiredDisk]}
+		if requiredBackup.DiskEncrypted[requiredDisk] {
+			requiredDiskInfo.IsEncrypted = 1
+		}
+	}
+	if currentDisk == nil || requiredDiskInfo == nil {
+		return false
+	}
+	return isPlainLocalDisk(currentDisk) != isPlainLocalDisk(requiredDiskInfo)
+}
+
+func (b *Backuper) findDiffRecursive(ctx context.Context, requiredBackup *metadata.BackupMetadata, table metadata.TableMetadata, requiredTable *metadata.TableMetadata, disks []clickhouse.Disk, part metadata.Part, disk string) (map[string]string, bool, error) {
 	log.Debug().Fields(map[string]interface{}{"database": table.Database, "table": table.Table, "part": part.Name, "logger": "findDiffRecursive"}).Msg("start")
 	found := false
 	for _, requiredParts := range requiredTable.Parts {
@@ -2201,7 +2297,7 @@ func (b *Backuper) findDiffRecursive(ctx context.Context, requiredBackup *metada
 				found = true
 				if requiredPart.Required {
 					// pass nil, nil to fetch the next level of the backup chain (requiredBackup.RequiredBackup)
-					tableRemoteFiles, err := b.findDiffBackupFilesRemote(ctx, *requiredBackup, nil, nil, table, disk, part)
+					tableRemoteFiles, err := b.findDiffBackupFilesRemote(ctx, *requiredBackup, nil, nil, table, disks, disk, part)
 					if err != nil {
 						found = false
 						log.Warn().Msgf("try find %s.%s %s recursive return err: %v", table.Database, table.Table, part.Name, err)
@@ -2425,18 +2521,28 @@ func (b *Backuper) splitDisksByTypeAndStoragePolicy(disks []clickhouse.Disk) map
 	disksByTypeAndPolicy := map[string]map[string][]clickhouse.Disk{}
 	for _, d := range disks {
 		if !d.IsBackup {
-			if _, typeExists := disksByTypeAndPolicy[d.Type]; !typeExists {
-				disksByTypeAndPolicy[d.Type] = map[string][]clickhouse.Disk{}
+			typeKey := rebalanceDiskTypeKey(d.Type, d.IsEncrypted == 1)
+			if _, typeExists := disksByTypeAndPolicy[typeKey]; !typeExists {
+				disksByTypeAndPolicy[typeKey] = map[string][]clickhouse.Disk{}
 			}
 			for _, policy := range d.StoragePolicies {
-				if _, policyExists := disksByTypeAndPolicy[d.Type][policy]; !policyExists {
-					disksByTypeAndPolicy[d.Type][policy] = []clickhouse.Disk{}
+				if _, policyExists := disksByTypeAndPolicy[typeKey][policy]; !policyExists {
+					disksByTypeAndPolicy[typeKey][policy] = []clickhouse.Disk{}
 				}
-				disksByTypeAndPolicy[d.Type][policy] = append(disksByTypeAndPolicy[d.Type][policy], d)
+				disksByTypeAndPolicy[typeKey][policy] = append(disksByTypeAndPolicy[typeKey][policy], d)
 			}
 		}
 	}
 	return disksByTypeAndPolicy
+}
+
+// rebalanceDiskTypeKey - 22.9+ reports the underlying type for an encrypted disk, so an encrypted disk
+// is grouped apart from plain disks of the same type, https://github.com/Altinity/clickhouse-backup/issues/1670
+func rebalanceDiskTypeKey(diskType string, isEncrypted bool) string {
+	if isEncrypted {
+		return diskType + " (encrypted)"
+	}
+	return diskType
 }
 
 // getDownloadDiskForNonExistsDisk - https://github.com/Altinity/clickhouse-backup/issues/561

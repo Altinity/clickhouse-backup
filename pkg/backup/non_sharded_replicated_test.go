@@ -80,6 +80,26 @@ func TestIsNonShardedReplicatedPath(t *testing.T) {
 	assert.ErrorContains(t, err, "macro {undefined} from zookeeper path /clickhouse/tables/{undefined}/t is not defined in system.macros on ch1")
 }
 
+// The rows come from one query per shard, so the host and its macros are from the same replica, a replica with empty
+// system.macros is one row with an empty macro, https://github.com/Altinity/clickhouse-backup/issues/1702
+func TestShardMacrosFromRows(t *testing.T) {
+	rows := []shardMacroRow{
+		{Host: "s0r0", Macro: "shard", Substitution: "0"},
+		{Host: "s0r0", Macro: "replica", Substitution: "s0r0"},
+		{Host: "s1r1", Macro: "shard", Substitution: "1"},
+		{Host: "s1r1", Macro: "replica", Substitution: "s1r1"},
+		{Host: "nomacros", Macro: "", Substitution: ""},
+	}
+	macros := shardMacrosFromRows(rows)
+	assert.Equal(t, shardMacros{
+		"s0r0":     {"shard": "0", "replica": "s0r0"},
+		"s1r1":     {"shard": "1", "replica": "s1r1"},
+		"nomacros": {},
+	}, macros)
+	_, err := isNonShardedReplicatedPath("/clickhouse/tables/{uuid}/{shard}", macros)
+	assert.ErrorContains(t, err, "macro {shard} from zookeeper path /clickhouse/tables/{uuid}/{shard} is not defined in system.macros on nomacros")
+}
+
 func TestPathClusterMacros(t *testing.T) {
 	assert.Nil(t, pathClusterMacros("/clickhouse/tables/{uuid}/{database}/{table}"))
 	assert.Equal(t, []string{"cluster", "shard"}, pathClusterMacros("/clickhouse/tables/{cluster}/{shard}/{database}/{table}"))

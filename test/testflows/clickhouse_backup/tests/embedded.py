@@ -169,6 +169,45 @@ def restore_remote_on_cluster(self):
 
 @TestScenario
 @Requirements(
+    RQ_SRS_013_ClickHouse_BackupUtility_EmbeddedBackup_OnCluster("1.0"),
+    RQ_SRS_013_ClickHouse_BackupUtility_EmbeddedBackup_OnCluster_Worker("1.0"),
+)
+def restore_remote_on_cluster_by_backup_tags(self):
+    """restore_remote of an embedded backup without use_embedded_backup_restore still drives every shard,
+    embedded mode is taken from the backup tags, https://github.com/Altinity/clickhouse-backup/issues/1671
+    """
+    ch1, ch2 = self.context.nodes
+    url = self.context.url
+    backup_name = self.context.backup_name
+    command = f"restore_remote --env=CLICKHOUSE_USE_EMBEDDED_BACKUP_RESTORE=false {backup_name}"
+
+    with Given("I drop the table on every shard and remove local backups on every node"):
+        ch1.query(f"DROP TABLE IF EXISTS default.{TABLE} ON CLUSTER {CLUSTER} SYNC")
+        # delete local on the initiator removes the local backup on clickhouse2 too
+        self.context.backup.cmd(f"clickhouse-backup delete local {backup_name}")
+        self.context.backup2.cmd(f"test -d /var/lib/clickhouse/backup/{backup_name}", exitcode=1)
+
+    with When("I issue restore_remote on the initiator with use_embedded_backup_restore disabled"):
+        post_action(url=url, command=command)
+
+    with Then("the operation finishes successfully"):
+        row = wait_action(url=url, command=command)
+        assert row["status"] == "success", error(row)
+
+    with And("the worker on clickhouse2 gets use_embedded_backup_restore through --env and finishes"):
+        r = ch2.query(f"SELECT status, error FROM system.backup_actions "
+                      f"WHERE command LIKE 'restore_remote --env=_CLICKHOUSE_USE_EMBEDDED_BACKUP_RESTORE=1_ {WORKER_FLAG} %{backup_name}%' "
+                      f"ORDER BY start DESC LIMIT 1 FORMAT TSVRaw").output
+        assert r.startswith("success"), error(r)
+
+    with And("row counts on every shard match the originals"):
+        for node in (ch1, ch2):
+            with By(f"check {node.name}"):
+                assert row_count(node) == self.context.expected_rows[node.name], error()
+
+
+@TestScenario
+@Requirements(
     RQ_SRS_013_ClickHouse_BackupUtility_EmbeddedBackup_OnCluster_DeleteLocal("1.0"),
 )
 def delete_local_on_cluster(self):
@@ -194,6 +233,72 @@ def delete_local_on_cluster(self):
         for node in backup_nodes:
             with By(f"check {node.name}"):
                 node.cmd(f"test -d {backup_dir}", exitcode=1)
+
+
+@TestScenario
+@Requirements(
+    RQ_SRS_013_ClickHouse_BackupUtility_EmbeddedBackup_OnCluster_MetadataLayout("1.0"),
+)
+def tables_on_cluster(self):
+    """`tables` counts the parts of an embedded ON CLUSTER backup from the .backup manifest (#1688).
+
+    The part of a Replicated table with one zookeeper path on both shards is listed under both shards and counted once,
+    the parts of a table with the {shard2} macro in the zookeeper path are counted per shard. The part of shard 1 of
+    tables_1688_sharded has the same content as the part of tables_1688_global, ClickHouse stores it once under
+    tables_1688_global, so the physical folders of the nodes can't be used to count the parts.
+    """
+    ch1, ch2 = self.context.nodes
+    url = self.context.url
+    backup_name = f"{self.context.backup_name}_tables"
+    tables_pattern = "default.tables_1688_*"
+
+    try:
+        with Given("I create Replicated tables ON CLUSTER with one zookeeper path and with a sharded one"):
+            ch1.query(f"CREATE TABLE default.tables_1688_global ON CLUSTER {CLUSTER} (id UInt64) "
+                      f"ENGINE=ReplicatedMergeTree('/clickhouse/tables/{backup_name}_global', '{{replica}}') ORDER BY id")
+            # not ON CLUSTER: before 24.5 BACKUP ON CLUSTER compares the parts of replicas by table_shared_id, which is
+            # the table UUID, one UUID on both shards makes it compare the different parts of the shards and fail with
+            # code 647, fixed by https://github.com/ClickHouse/ClickHouse/pull/57684
+            for node in (ch1, ch2):
+                node.query("CREATE TABLE default.tables_1688_sharded (id UInt64) "
+                           f"ENGINE=ReplicatedMergeTree('/clickhouse/tables/{backup_name}_{{shard2}}', '{{replica}}') ORDER BY id")
+            ch1.query("INSERT INTO default.tables_1688_global SELECT number FROM numbers(10)")
+            ch2.query("SYSTEM SYNC REPLICA default.tables_1688_global")
+            ch1.query("INSERT INTO default.tables_1688_sharded SELECT number FROM numbers(10)")
+            ch2.query("INSERT INTO default.tables_1688_sharded SELECT number FROM numbers(10, 5)")
+
+        with And("I create an embedded ON CLUSTER backup of them"):
+            post_action(url=url, command=f"create_remote --tables={tables_pattern} {backup_name}")
+            row = wait_action(url=url, command=f"create_remote --tables={tables_pattern} {backup_name}")
+            assert row["status"] == "success", error(row)
+
+        with When("I list the tables of the remote backup through system.backup_actions"):
+            command = f"tables --remote-backup={backup_name} --tables={tables_pattern}"
+            ch1.query(f"INSERT INTO system.backup_actions(command) VALUES ('{command}')")
+            r = ch1.query(f"SELECT status, error, result FROM system.backup_actions WHERE command='{command}' "
+                          f"FORMAT JSONEachRow").output
+            action = json.loads(r.splitlines()[-1])
+
+        with Then("the command succeeds without warnings"):
+            assert action["status"] == "success", error(action)
+            assert action["error"] == "", error(action)
+
+        with And("engines, sharded and the logical parts of the cluster are reported"):
+            rows = {t["table"]: t for t in json.loads(action["result"])["tables"]}
+            assert rows["tables_1688_global"]["engine"] == "ReplicatedMergeTree", error(rows)
+            assert rows["tables_1688_global"]["sharded"] is False, error(rows)
+            assert rows["tables_1688_global"]["parts"] == 1, error(rows)
+            assert rows["tables_1688_sharded"]["engine"] == "ReplicatedMergeTree", error(rows)
+            assert rows["tables_1688_sharded"]["sharded"] is True, error(rows)
+            assert rows["tables_1688_sharded"]["parts"] == 2, error(rows)
+
+    finally:
+        with Finally("I remove the backup and the tables"):
+            self.context.backup.cmd(f"clickhouse-backup delete remote {backup_name}", exitcode=None)
+            self.context.backup.cmd(f"clickhouse-backup delete local {backup_name}", exitcode=None)
+            self.context.backup2.cmd(f"clickhouse-backup delete local {backup_name}", exitcode=None)
+            for table in ("tables_1688_global", "tables_1688_sharded"):
+                ch1.query(f"DROP TABLE IF EXISTS default.{table} ON CLUSTER {CLUSTER} SYNC", no_checks=True)
 
 
 @TestScenario
@@ -230,6 +335,75 @@ def worker_unavailable(self):
             backup2.cmd(f"clickhouse-backup delete local {backup_name}", exitcode=None)
 
 
+@TestScenario
+@Requirements(
+    RQ_SRS_013_ClickHouse_BackupUtility_CLI_RestoreRemote("1.0"),
+)
+def embedded_restore_mapping(self):
+    """Embedded restore_remote with --restore-database-mapping / --restore-table-mapping
+    restores into the target without touching the source, https://github.com/Altinity/clickhouse-backup/issues/1658.
+    """
+    clickhouse = self.context.nodes[0]
+    backup = self.context.backup
+    backup_name = "embedded_restore_mapping"
+
+    with open(self.context.backup_config_origin) as f:
+        s3_path = yaml.safe_load(f)["s3"]["path"]
+
+    try:
+        with Given("I configure clickhouse-backup for embedded backups to minio"):
+            config_modifier(fields={
+                "general": {"remote_storage": "s3"},
+                "s3": {
+                    "access_key": MINIO_ACCESS_KEY,
+                    "secret_key": MINIO_SECRET_KEY,
+                    "endpoint": MINIO_URL,
+                    "bucket": MINIO_BUCKET,
+                    "region": "us-west-2",
+                    "object_disk_path": f"{s3_path}_embedded_disk",
+                },
+                "clickhouse": {
+                    # ValidateConfig requires clickhouse.timeout >= 240m with use_embedded_backup_restore
+                    "timeout": "4h",
+                    "use_embedded_backup_restore": True,
+                    "embedded_backup_disk": "",
+                },
+            })
+
+        with And("I create a source table with 10 rows"):
+            clickhouse.query("CREATE DATABASE IF NOT EXISTS emb_src")
+            clickhouse.query("CREATE TABLE emb_src.t (id UInt64) ENGINE=MergeTree ORDER BY id")
+            clickhouse.query("INSERT INTO emb_src.t SELECT number FROM numbers(10)")
+
+        with When("I create an embedded remote backup"):
+            backup.cmd(f"clickhouse-backup create_remote --tables=emb_src.t {backup_name}")
+            backup.cmd(f"clickhouse-backup delete local {backup_name}")
+
+        with And("I restore it with --restore-database-mapping"):
+            backup.cmd(f"clickhouse-backup restore_remote --tables=emb_src.t "
+                       f"--restore-database-mapping=emb_src:emb_dst {backup_name}")
+            backup.cmd(f"clickhouse-backup delete local {backup_name}")
+
+        with And("I restore it with --restore-table-mapping"):
+            backup.cmd(f"clickhouse-backup restore_remote --tables=emb_src.t "
+                       f"--restore-table-mapping=emb_src.t:emb_dst.t_copy {backup_name}")
+
+        with Then("both targets and the untouched source have 10 rows"):
+            for table in ("emb_dst.t", "emb_dst.t_copy", "emb_src.t"):
+                with By(f"check {table}"):
+                    assert clickhouse.query(f"SELECT count() FROM {table}").output.strip() == "10", error()
+
+    finally:
+        with Finally("I remove the backup and the databases"):
+            backup.cmd(f"clickhouse-backup delete remote {backup_name}", exitcode=None)
+            backup.cmd(f"clickhouse-backup delete local {backup_name}", exitcode=None)
+            clickhouse.query("DROP DATABASE IF EXISTS emb_src SYNC", no_checks=True)
+            clickhouse.query("DROP DATABASE IF EXISTS emb_dst SYNC", no_checks=True)
+
+        with And("I restore the original config"):
+            config_modifier()
+
+
 @TestFeature
 @Requirements(
     RQ_SRS_013_ClickHouse_BackupUtility_EmbeddedBackup_OnCluster("1.0"),
@@ -237,10 +411,6 @@ def worker_unavailable(self):
 )
 def embedded_on_cluster(self):
     """Embedded BACKUP/RESTORE ON CLUSTER orchestration between two clickhouse-backup servers (#928)."""
-    # BACKUP ... ON CLUSTER TO S3(...) needs the S3 backup engine and production ready BACKUP/RESTORE,
-    # same gate as TestEmbeddedS3 in test/integration, https://github.com/ClickHouse/ClickHouse/issues/39416
-    if os.environ.get("CLICKHOUSE_VERSION", "26.8") < "23.3":
-        skip("embedded BACKUP/RESTORE ON CLUSTER needs ClickHouse 23.3+")
     ch1, ch2 = self.context.nodes
     backup = self.context.backup
     backup2 = self.context.backup2
@@ -273,6 +443,8 @@ def embedded_on_cluster(self):
                     "use_embedded_backup_restore": True,
                     "use_embedded_backup_restore_cluster": CLUSTER,
                     "embedded_backup_disk": "",
+                    # `tables` resolves sharded of Replicated tables on this cluster, the {cluster} macro is `clus`
+                    "skip_check_non_sharded_replicated_tables_cluster": CLUSTER,
                 },
             })
 
@@ -282,7 +454,7 @@ def embedded_on_cluster(self):
             for node in (ch1, ch2):
                 wait_integration_tables(node=node)
 
-        for scenario in loads(current_module(), Scenario, Suite):
+        for scenario in (create_remote_on_cluster, restore_remote_on_cluster, restore_remote_on_cluster_by_backup_tags, delete_local_on_cluster, tables_on_cluster, worker_unavailable):
             Scenario(run=scenario)
 
     finally:
@@ -294,3 +466,14 @@ def embedded_on_cluster(self):
 
         with And("I restore the original config"):
             config_modifier()
+
+
+@TestFeature
+def embedded(self):
+    """Embedded BACKUP/RESTORE via use_embedded_backup_restore: true."""
+    # BACKUP ... TO S3(...) needs the S3 backup engine and production ready BACKUP/RESTORE,
+    # same gate as TestEmbeddedS3 in test/integration, https://github.com/ClickHouse/ClickHouse/issues/39416
+    if os.environ.get("CLICKHOUSE_VERSION", "26.8") < "23.3":
+        skip("embedded BACKUP/RESTORE needs ClickHouse 23.3+")
+    Feature(run=embedded_on_cluster)
+    Scenario(run=embedded_restore_mapping)

@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -48,6 +49,7 @@ type APIServer struct {
 	config                  *config.Config
 	configMutex             sync.RWMutex
 	server                  *http.Server
+	metricsServer           *http.Server
 	restart                 chan struct{}
 	stop                    chan struct{}
 	metrics                 *metrics.APIMetrics
@@ -178,6 +180,9 @@ func (api *APIServer) Stop() error {
 	for _, cmd := range status.Current.CancelAll("canceled during server stop") {
 		pidlock.RemovePidFileForCommand(cmd)
 	}
+	if api.metricsServer != nil {
+		_ = api.metricsServer.Close()
+	}
 	return api.server.Close()
 }
 
@@ -197,11 +202,24 @@ func (api *APIServer) Restart() error {
 	if api.server != nil {
 		_ = api.server.Close()
 	}
-	server := api.registerHTTPHandlers()
-	api.server = server
+	if api.metricsServer != nil {
+		_ = api.metricsServer.Close()
+	}
+	api.server = api.registerHTTPHandlers()
+	api.metricsServer = api.registerMetricsHTTPHandlers()
+	api.serve(api.server)
+	if api.metricsServer != nil {
+		log.Info().Msgf("Starting metrics server on %s", api.metricsServer.Addr)
+		api.serve(api.metricsServer)
+	}
+	return nil
+}
+
+// serve - run ListenAndServe or ListenAndServeTLS for srv in background, depends on api.secure
+func (api *APIServer) serve(srv *http.Server) {
 	if api.GetConfig().API.Secure {
 		go func() {
-			err = api.server.ListenAndServeTLS(api.GetConfig().API.CertificateFile, api.GetConfig().API.PrivateKeyFile)
+			err := srv.ListenAndServeTLS(api.GetConfig().API.CertificateFile, api.GetConfig().API.PrivateKeyFile)
 			if err != nil {
 				if errors.Is(err, http.ErrServerClosed) {
 					log.Warn().Msgf("ListenAndServeTLS get signal: %s", err.Error())
@@ -210,11 +228,11 @@ func (api *APIServer) Restart() error {
 				}
 			}
 		}()
-		return nil
+		return
 	}
 
 	go func() {
-		if err = api.server.ListenAndServe(); err != nil {
+		if err := srv.ListenAndServe(); err != nil {
 			if errors.Is(err, http.ErrServerClosed) {
 				log.Warn().Msgf("ListenAndServe get signal: %s", err.Error())
 			} else {
@@ -222,7 +240,6 @@ func (api *APIServer) Restart() error {
 			}
 		}
 	}()
-	return nil
 }
 
 // registerHTTPHandlers - resister API routes
@@ -230,7 +247,7 @@ func (api *APIServer) registerHTTPHandlers() *http.Server {
 	r := mux.NewRouter()
 	r.Use(api.basicAuthMiddleware)
 	r.NotFoundHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		api.writeError(w, http.StatusNotFound, r.URL.Path, errors.Errorf("%s %s 404 Not Found", r.Method, r.URL))
+		api.writeError(w, http.StatusNotFound, r.URL.Path, errors.Errorf("%s %s 404 Not Found", r.Method, r.URL.Path))
 	})
 	r.MethodNotAllowedHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		api.writeError(w, http.StatusMethodNotAllowed, r.URL.Path, errors.Errorf("405 Method %s Not Allowed", r.Method))
@@ -285,11 +302,37 @@ func (api *APIServer) registerHTTPHandlers() *http.Server {
 	}
 
 	api.routes = routes
-	api.registerMetricsHandlers(r, api.GetConfig().API.EnableMetrics, api.GetConfig().API.EnablePprof)
+	// when api.metrics_listen is set, /metrics is served only by the separate metrics server
+	api.registerMetricsHandlers(r, api.GetConfig().API.EnableMetrics && api.GetConfig().API.MetricsListenAddr == "", api.GetConfig().API.EnablePprof)
 	srv := &http.Server{
 		Addr:    api.GetConfig().API.ListenAddr,
 		Handler: r,
 	}
+	api.setTLSClientCA(srv)
+	return srv
+}
+
+// registerMetricsHTTPHandlers - separate server for api.metrics_listen, serves only /metrics and /health, without basic auth, TLS the same as api.listen
+// returns nil when api.metrics_listen is empty or metrics disabled, https://github.com/Altinity/clickhouse-backup/issues/1680
+func (api *APIServer) registerMetricsHTTPHandlers() *http.Server {
+	if api.GetConfig().API.MetricsListenAddr == "" || !api.GetConfig().API.EnableMetrics {
+		return nil
+	}
+	r := mux.NewRouter()
+	r.NotFoundHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		api.writeError(w, http.StatusNotFound, r.URL.Path, errors.Errorf("%s %s 404 Not Found", r.Method, r.URL.Path))
+	})
+	api.registerMetricsHandlers(r, true, false)
+	srv := &http.Server{
+		Addr:    api.GetConfig().API.MetricsListenAddr,
+		Handler: r,
+	}
+	api.setTLSClientCA(srv)
+	return srv
+}
+
+// setTLSClientCA - require client certificates signed by api.ca_cert_file
+func (api *APIServer) setTLSClientCA(srv *http.Server) {
 	if api.GetConfig().API.CACertFile != "" {
 		caCert, err := os.ReadFile(api.GetConfig().API.CACertFile)
 		if err != nil {
@@ -302,8 +345,6 @@ func (api *APIServer) registerHTTPHandlers() *http.Server {
 			ClientAuth: tls.RequireAndVerifyClientCert,
 		}
 	}
-
-	return srv
 }
 
 func (api *APIServer) basicAuthMiddleware(next http.Handler) http.Handler {
@@ -313,6 +354,11 @@ func (api *APIServer) basicAuthMiddleware(next http.Handler) http.Handler {
 		} else {
 			log.Debug().Msgf("API call %s %s", r.Method, r.URL.Path)
 		}
+		// /health, /metrics and /debug/pprof/* never require api.username/api.password, /metrics and /debug/pprof/* are registered only when enabled
+		if r.URL.Path == "/health" || r.URL.Path == "/metrics" || strings.HasPrefix(r.URL.Path, "/debug/pprof/") {
+			next.ServeHTTP(w, r)
+			return
+		}
 		user, pass, _ := r.BasicAuth()
 		query := r.URL.Query()
 		if u, exist := query["user"]; exist {
@@ -321,8 +367,13 @@ func (api *APIServer) basicAuthMiddleware(next http.Handler) http.Handler {
 		if p, exist := query["pass"]; exist {
 			pass = p[0]
 		}
-		if (user != api.GetConfig().API.Username) || (pass != api.GetConfig().API.Password) {
-			log.Warn().Msgf("%s %s Authorization failed %s:%s", r.Method, r.URL, user, pass)
+		// one config snapshot, so a concurrent config reload can't mix the old username with the new password
+		apiCfg := api.GetConfig().API
+		userOK := subtle.ConstantTimeCompare([]byte(user), []byte(apiCfg.Username)) == 1
+		passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(apiCfg.Password)) == 1
+		if !userOK || !passOK {
+			// never log the password, and log only the path, because the query string can carry ?pass=
+			log.Warn().Msgf("%s %s Authorization failed for user %q", r.Method, r.URL.Path, user)
 			w.Header().Set("WWW-Authenticate", "Basic realm=\"Provide username and password\"")
 			w.WriteHeader(http.StatusUnauthorized)
 			if _, err := w.Write([]byte("401 Unauthorized\n")); err != nil {
@@ -414,6 +465,12 @@ func (api *APIServer) actions(w http.ResponseWriter, r *http.Request) {
 				api.writeError(w, http.StatusInternalServerError, row.Command, err)
 				return
 			}
+		case "tables":
+			actionsResults, err = api.actionsTablesHandler(row, args, actionsResults)
+			if err != nil {
+				api.writeError(w, http.StatusInternalServerError, row.Command, err)
+				return
+			}
 		case "delete":
 			actionsResults, err = api.actionsDeleteHandler(row, args, actionsResults)
 			if err != nil {
@@ -439,7 +496,9 @@ func (api *APIServer) actionsDeleteHandler(row status.ActionRow, args []string, 
 		return actionsResults, ErrAPILocked
 	}
 	commandId, _ := status.Current.Start(row.Command)
-	err := api.newCliApp().Run(context.Background(), append([]string{"clickhouse-backup", "-c", api.configPath, "--command-id", strconv.FormatInt(int64(commandId), 10)}, args...))
+	err, _ := api.metrics.ExecuteWithMetrics("delete", 0, func() error {
+		return api.newCliApp().Run(context.Background(), append([]string{"clickhouse-backup", "-c", api.configPath, "--command-id", strconv.FormatInt(int64(commandId), 10)}, args...))
+	})
 	if err == nil {
 		// refresh metrics before marking the operation as completed so /metrics observers see consistent state
 		if metricsErr := api.UpdateBackupMetrics(context.Background(), args[1] == "local"); metricsErr != nil {
@@ -455,6 +514,23 @@ func (api *APIServer) actionsDeleteHandler(row status.ActionRow, args []string, 
 		Operation: row.Command,
 	})
 	log.Info().Msg("DELETED")
+	return actionsResults, nil
+}
+
+// actionsTablesHandler runs `tables` synchronously, the INSERT INTO system.backup_actions returns when the JSON of the tables
+// is already in the result of the status row. `tables` only reads, so it runs even when another command is in progress,
+// https://github.com/Altinity/clickhouse-backup/issues/1688
+func (api *APIServer) actionsTablesHandler(row status.ActionRow, args []string, actionsResults []actionsResultsRow) ([]actionsResultsRow, error) {
+	commandId, _ := status.Current.Start(row.Command)
+	err := api.newCliApp().Run(context.Background(), append([]string{"clickhouse-backup", "-c", api.configPath, "--command-id", strconv.FormatInt(int64(commandId), 10)}, args...))
+	status.Current.Stop(commandId, err)
+	if err != nil {
+		return actionsResults, err
+	}
+	actionsResults = append(actionsResults, actionsResultsRow{
+		Status:    "success",
+		Operation: row.Command,
+	})
 	return actionsResults, nil
 }
 

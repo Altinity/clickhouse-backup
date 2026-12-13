@@ -1,4 +1,4 @@
-testflows==2.4.20
+testflows==2.5.1
 requests
 setuptools
 PyYAML

@@ -444,7 +444,7 @@ func (b *Backuper) rebaseCopyPartObjectDiskBlobs(ctx context.Context, copyGroup 
 			objSize := storageObject.ObjectSize
 			copyGroup.Go(func() error {
 				if copyErr := retry.RunCtx(ctx, func(ctx context.Context) error {
-					_, err := b.dst.CopyObject(ctx, objSize, srcBucket, srcObjKey, dstObjKey)
+					_, err := b.dst.CopyObject(ctx, objSize, srcBucket, srcObjKey, dstObjKey, storage.SSECustomerOf(b.dst))
 					return err
 				}); copyErr != nil {
 					return errors.Wrapf(copyErr, "CopyObject %s -> %s", srcObjKey, dstObjKey)
@@ -528,7 +528,7 @@ func (b *Backuper) rebaseCopyPart(ctx context.Context, copyGroup *errgroup.Group
 		}
 		copyGroup.Go(func() error {
 			if err := retry.RunCtx(ctx, func(ctx context.Context) error {
-				_, copyErr := b.dst.CopyObject(ctx, srcFile.Size(), srcBucket, path.Join(remotePath, srcRemote), path.Join(remotePath, dstRemote))
+				_, copyErr := b.dst.CopyObject(ctx, srcFile.Size(), srcBucket, path.Join(remotePath, srcRemote), path.Join(remotePath, dstRemote), storage.SSECustomerOf(b.dst))
 				return copyErr
 			}); err != nil {
 				return errors.Wrapf(err, "CopyObject %s -> %s", srcRemote, dstRemote)
@@ -558,7 +558,7 @@ func (b *Backuper) rebaseCopyPart(ctx context.Context, copyGroup *errgroup.Group
 		fileSize := f.Size()
 		copyGroup.Go(func() error {
 			if copyErr := retry.RunCtx(ctx, func(ctx context.Context) error {
-				_, err := b.dst.CopyObject(ctx, fileSize, srcBucket, path.Join(remotePath, srcRemote), path.Join(remotePath, dstRemote))
+				_, err := b.dst.CopyObject(ctx, fileSize, srcBucket, path.Join(remotePath, srcRemote), path.Join(remotePath, dstRemote), storage.SSECustomerOf(b.dst))
 				return err
 			}); copyErr != nil {
 				return errors.Wrapf(copyErr, "CopyObject %s -> %s", srcRemote, dstRemote)

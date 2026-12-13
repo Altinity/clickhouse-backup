@@ -316,6 +316,7 @@ clickhouse:
   skip_table_engines: []
   # CLICKHOUSE_SKIP_DISKS, list of disk names which are ignored during create, upload, download and restore command
   # The format for this env variable is "Disk1,disk2,disk3". For YAML please continue using array syntax
+  # a `cache` disk and the disk it wraps are one disk for clickhouse-backup, named as the wrapped disk in the backup, either of the two names skips both
   skip_disks: []
   # CLICKHOUSE_SKIP_DISK_TYPES, list of disk types which are ignored during create, upload, download and restore command
   # The format for this env variable is "Engine1,Engine2,engine3". For YAML please continue using array syntax
@@ -558,6 +559,7 @@ sftp:
   password: ""                 # SFTP_PASSWORD
   port: 22                     # SFTP_PORT
   key: ""                      # SFTP_KEY
+  known_hosts: ""              # SFTP_KNOWN_HOSTS, path to OpenSSH known_hosts file; when set, the server host key is verified against it, when empty host key is not checked
   path: ""                     # SFTP_PATH, `system.macros` values can be applied as {macro_name}
   object_disk_path: ""         # SFTP_OBJECT_DISK_PATH, path for backup of part from clickhouse object disks, if object disks present in clickhouse, then shall not be zero and shall not be prefixed by `path`
   concurrency: 1               # SFTP_CONCURRENCY, default: (download_concurrency * 3)
@@ -573,9 +575,10 @@ custom:
   command_timeout: "4h"        # CUSTOM_COMMAND_TIMEOUT
 api:
   listen: "localhost:7171"     # API_LISTEN
+  metrics_listen: ""           # API_METRICS_LISTEN, when not empty and `enable_metrics: true`, `/metrics` is served only on this address by a separate server with `/metrics` and `/health` only, without basic authorization, TLS settings (`secure`, `certificate_file`, `private_key_file`, `ca_cert_file`) are the same as for `listen`, allows to keep `listen` on `127.0.0.1` and expose only `/metrics` for Prometheus
   enable_metrics: true         # API_ENABLE_METRICS
   enable_pprof: false          # API_ENABLE_PPROF
-  username: ""                 # API_USERNAME, basic authorization for API endpoint
+  username: ""                 # API_USERNAME, basic authorization for API endpoint, `/health`, `/metrics` and `/debug/pprof/*` don't require it
   password: ""                 # API_PASSWORD
   secure: false                # API_SECURE, use TLS for listen API socket
   ca_cert_file: ""             # API_CA_CERT_FILE
@@ -685,6 +688,7 @@ Print list of tables: `curl -s localhost:7171/backup/tables | jq .`, exclude pat
 - Optional query argument `local_backup` (or `local-backup`) works the same as the `--local-backup=name` CLI argument: it lists tables from a local backup directly from disk (no live ClickHouse query required), with `size`, `total_bytes`, `parts`, and `disks` (JSON array) fields.
 - Optional boolean query argument `list_parts` (alias `parts`) works the same as the `--list-parts`/`--parts` CLI argument: it attaches a `parts_list` array per table (`name`, `partition_id`, and against the live server also `total_bytes`/`size`). Works standalone against the live server or together with `remote_backup`/`local_backup`; against a remote/local backup, `partition_id` is derived from the `_`-delimited prefix of each part's name (no size available there).
 - Optional boolean query argument `partitions` (alias `list_partitions`) works the same as the `--partitions`/`--list-partitions` CLI argument: it attaches a `partitions` array per table (`partition_id`, and against the live server also `partition`/`parts`/`total_bytes`/`size`), aggregated from parts. Independent of `list_parts`; against a remote/local backup, `partition_id` is derived the same way as `list_parts` (no partition value or size available there).
+- Every table has `engine`, the same value as `system.tables.engine` (`View`, `MaterializedView`, `Dictionary` for views and dictionaries), read from the CREATE query in the backup metadata for `remote_backup`/`local_backup`. `Replicated*` tables of a backup also have `sharded`: `false` when the zookeeper path resolves to one value on every shard of `skip_check_non_sharded_replicated_tables_cluster` (default `{cluster}`), compared by macro values from `system.macros` of each shard. Listing a backup with `Replicated*` tables fails when this cluster isn't found in `system.clusters`. For an embedded backup created `ON CLUSTER` (`embedded,cluster=<name>` tag) `parts` and `size` cover the whole cluster and come from the `.backup` manifest the way `RESTORE ON CLUSTER` inserts them: a part of a `Replicated*` table is listed in the folders of all replicas of its zookeeper path, so it is counted once per shard when `sharded` is `true` and once for the cluster when it's `false`, parts of other engines are counted on every node. ClickHouse stores files with equal content once even across tables, so the physical folders of a node don't show its parts. When `.backup` can't be read the tables are listed without size and parts with a warning.
 
 ### GET /backup/tables/all
 
@@ -938,6 +942,12 @@ You could pass multi line json each row in POST body
 Will return result for each command as separate json string in each line.
 
 A command executed with `--dry-run` fills the `result` field of its status row with the dry-run report, see `GET /backup/status`.
+
+`tables` accepts the same arguments as the CLI command (`--remote-backup`, `--local-backup`, `--tables`, `--all`, `--parts`, `--partitions`) and runs synchronously, the `result` field of its status row holds the `--format=json` output, see `GET /backup/tables` for the fields. Warnings, e.g. table metadata which can't be read in a partially downloaded backup, don't fail `tables`: such a table is listed with `engine` `unknown` and without size and parts, the warnings are in the `error` field while `status` stays `success`. It isn't blocked by other commands in progress:
+```sql
+INSERT INTO system.backup_actions(command) VALUES ('tables --remote-backup=backup_name');
+SELECT status, error, result FROM system.backup_actions WHERE command='tables --remote-backup=backup_name';
+```
 
 ### GET /backup/actions
 

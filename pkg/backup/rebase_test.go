@@ -119,7 +119,7 @@ func (m *rebaseRemoteMock) PutFile(_ context.Context, key string, r io.ReadClose
 	return nil
 }
 
-func (m *rebaseRemoteMock) CopyObject(ctx context.Context, srcSize int64, _, srcKey, dstKey string) (int64, error) {
+func (m *rebaseRemoteMock) CopyObject(ctx context.Context, srcSize int64, _, srcKey, dstKey string, _ storage.SSECustomer) (int64, error) {
 	if err := m.errs["CopyObject "+srcKey]; err != nil {
 		return 0, err
 	}

@@ -109,7 +109,15 @@ type RemoteStorage interface {
 	// delegating to PutFileAbsoluteIfAbsent. This is what casstorage should call
 	// so that CAS marker keys are in the same namespace as ordinary objects.
 	PutFileIfAbsent(ctx context.Context, key string, r io.ReadCloser, localSize int64) (created bool, err error)
-	CopyObject(ctx context.Context, srcSize int64, srcBucket, srcKey, dstKey string) (int64, error)
+	// CopyObject server-side copy, srcSSEC - SSE-C key the source object was written with, only S3 uses it
+	CopyObject(ctx context.Context, srcSize int64, srcBucket, srcKey, dstKey string, srcSSEC SSECustomer) (int64, error)
+}
+
+// SSECustomer - SSE-C key triplet, S3 CopyObject must send the key of an SSE-C encrypted source to read it
+type SSECustomer struct {
+	Algorithm string
+	Key       string
+	KeyMD5    string
 }
 
 // RangedReaderProvider is implemented by remote storages that can stream one large object as concurrent

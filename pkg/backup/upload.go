@@ -106,7 +106,7 @@ func (b *Backuper) Upload(backupName string, deleteSource bool, diffFrom, diffFr
 					Database: table.Database,
 					Table:    table.Table,
 				}]; diffExists {
-					b.markDuplicatedParts(backupMetadata, &diffTable, table, checkLocalPart)
+					b.markDuplicatedParts(backupMetadata, &diffTable, table, disks, checkLocalPart)
 				}
 				tableDataSize, tableParts, unknownParts := b.estimateUploadDataSize(table, disks)
 				report.DataSize += tableDataSize
@@ -200,17 +200,19 @@ type uploadPrologueResult struct {
 // on success b.dst is connected and the caller is responsible for closing it
 func (b *Backuper) uploadPrologue(ctx context.Context, backupName, diffFrom, diffFromRemote, tablePattern string, partitions []string, schemaOnly, rbacOnly, configsOnly, namedCollectionsOnly bool) (result *uploadPrologueResult, err error) {
 	var disks []clickhouse.Disk
-	if _, disks, err = b.getLocalBackup(ctx, backupName, nil); err != nil {
+	var localBackup *LocalBackup
+	if localBackup, disks, err = b.getLocalBackup(ctx, backupName, nil); err != nil {
 		return nil, errors.Wrap(err, "can't find local backup")
 	}
 	if !schemaOnly && !rbacOnly && !configsOnly && !namedCollectionsOnly {
-		if err = b.checkDisksConsistency(disks); err != nil {
+		if err = b.checkDisksConsistency(disks, strings.Contains(localBackup.Tags, "embedded")); err != nil {
 			return nil, err
 		}
 	}
 	if initErr := b.initDisksPathsAndBackupDestination(ctx, disks, backupName); initErr != nil {
 		return nil, errors.Wrap(initErr, "initDisksPathsAndBackupDestination")
 	}
+	b.setEmbeddedBackupDataPathByTags(localBackup.Tags, disks)
 	defer func() {
 		if err != nil {
 			if closeErr := b.dst.Close(ctx); closeErr != nil {
@@ -228,7 +230,7 @@ func (b *Backuper) uploadPrologue(ctx context.Context, backupName, diffFrom, dif
 		if backupName == remoteBackups[i].BackupName {
 			// the nodes of an embedded ON CLUSTER backup share one remote backup folder: a worker joins it, and the initiator
 			// can see it as broken (no metadata.json yet) while the workers upload in parallel, https://github.com/Altinity/clickhouse-backup/issues/928
-			if b.EmbeddedOnClusterWorker || (remoteBackups[i].Broken != "" && b.embeddedClusterInitiator()) {
+			if b.EmbeddedOnClusterWorker || (remoteBackups[i].Broken != "" && b.embeddedClusterInitiator(strings.Contains(localBackup.Tags, "embedded"))) {
 				continue
 			}
 			backupExistsOnRemote = true
@@ -335,7 +337,7 @@ func (b *Backuper) uploadOneTable(ctx context.Context, backupName string, delete
 			Database: table.Database,
 			Table:    table.Table,
 		}]; diffExists {
-			b.markDuplicatedParts(backupMetadata, &diffTable, table, checkLocalPart)
+			b.markDuplicatedParts(backupMetadata, &diffTable, table, disks, checkLocalPart)
 		}
 	}
 	log.Info().Fields(map[string]interface{}{
@@ -739,6 +741,21 @@ func (b *Backuper) uploadNamedCollections(ctx context.Context, backupName string
 	return b.uploadBackupRelatedDir(ctx, namedCollectionsBackupPath, namedCollectionsGlobPattern, remoteNamedCollectionsArchive)
 }
 
+// uploadCompressedStream is a variable to let tests count uploads without a real compression setup.
+var uploadCompressedStream = (*storage.BackupDestination).UploadCompressedStream
+
+// statUploadedFile verifies an archive without repeating a successful upload.
+func (b *Backuper) statUploadedFile(ctx context.Context, key string) (storage.RemoteFile, error) {
+	retry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), postUploadStatClassifier{b: b, key: key})
+	var file storage.RemoteFile
+	err := retry.RunCtx(ctx, func(ctx context.Context) error {
+		var err error
+		file, err = b.dst.StatFile(ctx, key)
+		return err
+	})
+	return file, err
+}
+
 func (b *Backuper) uploadBackupRelatedDir(ctx context.Context, localBackupRelatedDir, localFilesGlobPattern, destinationRemote string) (uint64, error) {
 	if _, err := os.Stat(localBackupRelatedDir); os.IsNotExist(err) {
 		return 0, nil
@@ -784,19 +801,15 @@ func (b *Backuper) uploadBackupRelatedDir(ctx context.Context, localBackupRelate
 		return uint64(remoteUploadedBytes), nil
 	}
 	retry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), b)
-	var remoteUploaded storage.RemoteFile
 	err = retry.RunCtx(ctx, func(ctx context.Context) error {
-		var uploadErr error
-		if uploadErr = b.dst.UploadCompressedStream(ctx, localBackupRelatedDir, localFiles, destinationRemote, b.cfg.General.UploadMaxBytesPerSecond); uploadErr != nil {
-			return errors.Wrapf(uploadErr, "can't uploadBackupRelatedDir compressed %s", destinationRemote)
-		}
-		if remoteUploaded, uploadErr = b.dst.StatFile(ctx, destinationRemote); uploadErr != nil {
-			return errors.Wrapf(uploadErr, "can't check uploadBackupRelatedDir destinationRemote: %s, error", destinationRemote)
-		}
-		return nil
+		return uploadCompressedStream(b.dst, ctx, localBackupRelatedDir, localFiles, destinationRemote, b.cfg.General.UploadMaxBytesPerSecond)
 	})
 	if err != nil {
-		return 0, errors.Wrap(err, "uploadBackupRelatedDir")
+		return 0, errors.Wrapf(err, "can't uploadBackupRelatedDir compressed %s", destinationRemote)
+	}
+	remoteUploaded, err := b.statUploadedFile(ctx, destinationRemote)
+	if err != nil {
+		return 0, errors.Wrapf(err, "can't check uploadBackupRelatedDir destinationRemote: %s, error", destinationRemote)
 	}
 	if b.resume {
 		if err = b.resumableState.AppendToState(destinationRemote, remoteUploaded.Size()); err != nil {
@@ -947,19 +960,14 @@ func (b *Backuper) uploadTableData(ctx context.Context, backupName string, delet
 					log.Debug().Msgf("start upload %d files to %s", len(localFiles), remoteDataFile)
 					retry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), b)
 					err := retry.RunCtx(ctx, func(ctx context.Context) error {
-						return b.dst.UploadCompressedStream(ctx, backupPath, localFiles, remoteDataFile, b.cfg.General.UploadMaxBytesPerSecond)
+						return uploadCompressedStream(b.dst, ctx, backupPath, localFiles, remoteDataFile, b.cfg.General.UploadMaxBytesPerSecond)
 					})
 					if err != nil {
 						log.Error().Msgf("UploadCompressedStream return error: %v", err)
 						return errors.Wrap(err, "can't upload")
 					}
 
-					var remoteFile storage.RemoteFile
-					retry = retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), b)
-					err = retry.RunCtx(ctx, func(ctx context.Context) error {
-						remoteFile, err = b.dst.StatFile(ctx, remoteDataFile)
-						return err
-					})
+					remoteFile, err := b.statUploadedFile(ctx, remoteDataFile)
 					if err != nil {
 						return errors.Wrapf(err, "can't check uploaded remoteDataFile: %s, error", remoteDataFile)
 					}
@@ -1090,53 +1098,70 @@ func (b *Backuper) uploadTableMetadataEmbedded(ctx context.Context, backupName s
 	return info.Size(), nil
 }
 
-func (b *Backuper) markDuplicatedParts(backup *metadata.BackupMetadata, existsTable *metadata.TableMetadata, newTable *metadata.TableMetadata, checkLocal bool) {
-	for disk, newParts := range newTable.Parts {
-		if _, diskExists := existsTable.Parts[disk]; diskExists {
-			if len(existsTable.Parts[disk]) == 0 {
-				continue
-			}
-			existsPartsMap := common.EmptyMap{}
-			for _, p := range existsTable.Parts[disk] {
-				existsPartsMap[p.Name] = struct{}{}
-			}
-			for i := range newParts {
-				name := newParts[i].Name
-				if _, partExists := existsPartsMap[name]; !partExists {
-					continue
-				}
-				// Name matched in the diff backup — verify content fingerprint
-				// before treating the part as a duplicate. Prefer
-				// hash_of_all_files; fall back to legacy checksums; if neither
-				// side has any fingerprint, accept the name match.
-				// See https://github.com/Altinity/clickhouse-backup/issues/1307
-				if diffHash, ok := existsTable.HashOfAllFiles[name]; ok {
-					newHash := newTable.HashOfAllFiles[name]
-					if newHash == "" || diffHash != newHash {
-						log.Debug().Msgf("part %s.%s/%s name matched diff backup %s but hash_of_all_files mismatch (%q vs %q), will be re-uploaded", existsTable.Database, existsTable.Table, name, backup.RequiredBackup, diffHash, newHash)
-						continue
-					}
-				} else if diffCksum, ok := existsTable.Checksums[name]; ok {
-					newCksum, newOk := newTable.Checksums[name]
-					if !newOk || diffCksum != newCksum {
-						log.Debug().Msgf("part %s.%s/%s name matched diff backup %s but checksums mismatch (%d vs %d), will be re-uploaded", existsTable.Database, existsTable.Table, name, backup.RequiredBackup, diffCksum, newCksum)
-						continue
-					}
-				}
-				if checkLocal {
-					dbAndTablePath := path.Join(common.TablePathEncode(existsTable.Database), common.TablePathEncode(existsTable.Table))
-					existsPath := path.Join(b.DiskToPathMap[disk], "backup", backup.RequiredBackup, "shadow", dbAndTablePath, disk, name)
-					newPath := path.Join(b.DiskToPathMap[disk], "backup", backup.BackupName, "shadow", dbAndTablePath, disk, name)
-
-					if err := filesystemhelper.IsDuplicatedParts(existsPath, newPath); err != nil {
-						log.Debug().Msgf("part '%s' and '%s' must be the same: %v", existsPath, newPath, err)
-						continue
-					}
-				}
-				newParts[i].Required = true
-			}
+func (b *Backuper) markDuplicatedParts(backup *metadata.BackupMetadata, existsTable *metadata.TableMetadata, newTable *metadata.TableMetadata, disks []clickhouse.Disk, checkLocal bool) {
+	// part name -> disk in the diff backup, a part lives on exactly one disk
+	existsPartDisks := map[string]string{}
+	for disk, parts := range existsTable.Parts {
+		for _, p := range parts {
+			existsPartDisks[p.Name] = disk
 		}
 	}
+	for disk, newParts := range newTable.Parts {
+		for i := range newParts {
+			name := newParts[i].Name
+			existsDisk, partExists := existsPartDisks[name]
+			if !partExists {
+				continue
+			}
+			// a part moved between disks (TTL TO VOLUME, MOVE PARTITION) keeps name and hash_of_all_files,
+			// reuse it only when both disks store the same bytes in the backup, checkLocal compares inodes
+			// which never match across disks, see https://github.com/Altinity/clickhouse-backup/issues/1663
+			if existsDisk != disk && (checkLocal || !isCrossDiskReuseCompatible(b.findDiskByName(disks, existsDisk), b.findDiskByName(disks, disk))) {
+				continue
+			}
+			// Name matched in the diff backup — verify content fingerprint
+			// before treating the part as a duplicate. Prefer
+			// hash_of_all_files; fall back to legacy checksums; if neither
+			// side has any fingerprint, accept the name match.
+			// See https://github.com/Altinity/clickhouse-backup/issues/1307
+			if diffHash, ok := existsTable.HashOfAllFiles[name]; ok {
+				newHash := newTable.HashOfAllFiles[name]
+				if newHash == "" || diffHash != newHash {
+					log.Debug().Msgf("part %s.%s/%s name matched diff backup %s but hash_of_all_files mismatch (%q vs %q), will be re-uploaded", existsTable.Database, existsTable.Table, name, backup.RequiredBackup, diffHash, newHash)
+					continue
+				}
+			} else if diffCksum, ok := existsTable.Checksums[name]; ok {
+				newCksum, newOk := newTable.Checksums[name]
+				if !newOk || diffCksum != newCksum {
+					log.Debug().Msgf("part %s.%s/%s name matched diff backup %s but checksums mismatch (%d vs %d), will be re-uploaded", existsTable.Database, existsTable.Table, name, backup.RequiredBackup, diffCksum, newCksum)
+					continue
+				}
+			}
+			if checkLocal {
+				dbAndTablePath := path.Join(common.TablePathEncode(existsTable.Database), common.TablePathEncode(existsTable.Table))
+				existsPath := path.Join(b.DiskToPathMap[disk], "backup", backup.RequiredBackup, "shadow", dbAndTablePath, disk, name)
+				newPath := path.Join(b.DiskToPathMap[disk], "backup", backup.BackupName, "shadow", dbAndTablePath, disk, name)
+
+				if err := filesystemhelper.IsDuplicatedParts(existsPath, newPath); err != nil {
+					log.Debug().Msgf("part '%s' and '%s' must be the same: %v", existsPath, newPath, err)
+					continue
+				}
+			}
+			newParts[i].Required = true
+		}
+	}
+}
+
+// isCrossDiskReuseCompatible - a part moved between two disks can be referenced from the diff backup
+// only when both disks keep plain part files: object disks keep object metadata files instead of data,
+// encrypted disks keep ciphertext, while hash_of_all_files is the same for all of them
+func isCrossDiskReuseCompatible(existsDisk, newDisk *clickhouse.Disk) bool {
+	return existsDisk != nil && newDisk != nil && isPlainLocalDisk(existsDisk) && isPlainLocalDisk(newDisk)
+}
+
+// isPlainLocalDisk - 22.9+ reports the underlying type for encrypted disks, so is_encrypted is checked too
+func isPlainLocalDisk(disk *clickhouse.Disk) bool {
+	return disk.Type == "local" && disk.IsEncrypted == 0
 }
 
 func (b *Backuper) ReadBackupMetadataLocal(ctx context.Context, backupName string) (*metadata.BackupMetadata, error) {

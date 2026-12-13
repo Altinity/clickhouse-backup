@@ -207,17 +207,17 @@ func (b *Backuper) shouldSkipByTableEngine(t metadata.TableMetadata) bool {
 }
 
 func (b *Backuper) shouldDiskNameSkipByNameOrType(diskName string, disks []clickhouse.Disk) bool {
-	for _, disk := range disks {
-		if disk.Name == diskName {
-			return b.shouldSkipByDiskNameOrType(disk)
-		}
+	if disk := b.findDiskByName(disks, diskName); disk != nil {
+		return b.shouldSkipByDiskNameOrType(*disk)
 	}
 	return false
 }
 
+// shouldSkipByDiskNameOrType - `clickhouse.skip_disks` matches a cache disk and the disk it wraps by either name,
+// they are one entry of GetDisks and the same data
 func (b *Backuper) shouldSkipByDiskNameOrType(disk clickhouse.Disk) bool {
 	for _, diskName := range b.cfg.ClickHouse.SkipDisks {
-		if diskName == disk.Name {
+		if disk.HasName(diskName) {
 			return true
 		}
 	}
@@ -357,6 +357,14 @@ func changeTableQueryToAdjustDatabaseMapping(originTables *ListOfTables, dbMapRu
 	for i := 0; i < len(*originTables); i++ {
 		originTable := (*originTables)[i]
 		if targetDB, isMapped := dbMapRule[originTable.Database]; isMapped {
+			// Preserve the backup-side names before they are overwritten with the target,
+			// so the embedded RESTORE path can emit `RESTORE TABLE <origin> AS <target>`.
+			if originTable.OriginalDatabase == "" {
+				originTable.OriginalDatabase = originTable.Database
+			}
+			if originTable.OriginalTable == "" {
+				originTable.OriginalTable = originTable.Table
+			}
 			// substitute database in the table create query
 			var substitution string
 
@@ -455,6 +463,15 @@ func changeTableQueryToAdjustTableMapping(originTables *ListOfTables, tableMapRu
 		originTable := (*originTables)[i]
 		_, targetDatabase, targetTable, isMapped := lookupTableMapping(tableMapRule, originTable.Database, originTable.Table)
 		if isMapped {
+			// Preserve the backup-side names before they are overwritten with the target,
+			// so the embedded RESTORE path can emit `RESTORE TABLE <origin> AS <target>`.
+			// db-mapping runs first, so guard OriginalDatabase to keep the true origin.
+			if originTable.OriginalDatabase == "" {
+				originTable.OriginalDatabase = originTable.Database
+			}
+			if originTable.OriginalTable == "" {
+				originTable.OriginalTable = originTable.Table
+			}
 			// substitute table in the table create query
 			var substitution string
 

@@ -58,7 +58,7 @@ func TestCOSCopyObjectInvalidBucketIsPermanent(t *testing.T) {
 	u, err := url.Parse("https://bucket-1250000000.cos.na-ashburn.myqcloud.com")
 	require.NoError(t, err)
 	c := &COS{client: cos.NewClient(&cos.BaseURL{BucketURL: u}, &http.Client{})}
-	_, copyErr := c.CopyObject(context.Background(), 0, "clickhouse_backup_disk_gcs_over_s3", "src/key", "dst/key")
+	_, copyErr := c.CopyObject(context.Background(), 0, "clickhouse_backup_disk_gcs_over_s3", "src/key", "dst/key", SSECustomer{})
 	require.Error(t, copyErr)
 	assert.True(t, IsPermanentCopyObjectError(copyErr), "expected permanent CopyObject error, got: %v", copyErr)
 }

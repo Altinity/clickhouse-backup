@@ -87,7 +87,7 @@ func (f *fakeRemoteStorage) PutFileIfAbsent(_ context.Context, _ string, r io.Re
 	_ = r.Close()
 	return true, nil
 }
-func (f *fakeRemoteStorage) CopyObject(_ context.Context, _ int64, _, _, _ string) (int64, error) {
+func (f *fakeRemoteStorage) CopyObject(_ context.Context, _ int64, _, _, _ string, _ SSECustomer) (int64, error) {
 	return 0, nil
 }
 

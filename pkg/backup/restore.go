@@ -95,8 +95,8 @@ func (b *Backuper) Restore(backupName, tablePattern string, databaseMapping, tab
 
 	// every node of RESTORE ... ON CLUSTER reads its own shards/N/replicas/M/metadata/*.sql, so the workers fix them
 	// before the initiator issues the RESTORE SQL, https://github.com/Altinity/clickhouse-backup/issues/928
-	if b.embeddedClusterInitiator() && !b.skipEmbeddedClusterFanOut && !rbacOnly && !configsOnly && !namedCollectionsOnly {
-		if err := b.runEmbeddedClusterWorkers(ctx, embeddedClusterRestoreWorkerCommand("restore", backupName, tablePattern, databaseMapping, tableMapping, partitions, schemaOnly, dataOnly, dropExists, ignoreDependencies, schemaAsAttach, skipEmptyTables)); err != nil {
+	if !b.skipEmbeddedClusterFanOut && !rbacOnly && !configsOnly && !namedCollectionsOnly && b.embeddedClusterInitiator(b.isLocalBackupEmbedded(ctx, backupName)) {
+		if err := b.runEmbeddedClusterWorkers(ctx, embeddedClusterRestoreWorkerCommand("restore", backupName, b.embeddedClusterWorkerEnv(), tablePattern, databaseMapping, tableMapping, partitions, schemaOnly, dataOnly, dropExists, ignoreDependencies, schemaAsAttach, skipEmptyTables)); err != nil {
 			return errors.Wrap(err, "embedded ON CLUSTER workers")
 		}
 	}
@@ -135,13 +135,6 @@ func (b *Backuper) Restore(backupName, tablePattern string, databaseMapping, tab
 			return errors.Wrap(restoreErr, "RestoreData")
 		}
 	}
-	// do not create UDF when use --data, --rbac-only, --configs-only flags, https://github.com/Altinity/clickhouse-backup/issues/697
-	if (schemaOnly || (schemaOnly == dataOnly)) && !b.embeddedClusterWorkerSkipsDDL() {
-		if funcErr := b.restoreFunctions(ctx, backupMetadata); funcErr != nil {
-			return errors.Wrap(funcErr, "restoreFunctions")
-		}
-	}
-
 	//clean partially downloaded requiredBackup
 	if backupMetadata.RequiredBackup != "" {
 		if err = b.cleanPartialRequiredBackup(ctx, disks, backupMetadata.BackupName); err != nil {
@@ -265,11 +258,6 @@ func (b *Backuper) restorePrologue(ctx context.Context, backupName, tablePattern
 	if err != nil {
 		return nil, errors.Wrap(err, "ch.GetDisks")
 	}
-	if doRestoreData {
-		if err = b.checkDisksConsistency(disks); err != nil {
-			return nil, err
-		}
-	}
 	b.DefaultDataPath, err = b.ch.GetDefaultPath(disks)
 	if err != nil {
 		log.Warn().Msgf("%v", err)
@@ -291,6 +279,10 @@ func (b *Backuper) restorePrologue(ctx context.Context, backupName, tablePattern
 		b.EmbeddedBackupDataPath = b.DefaultDataPath
 	} else if err != nil {
 		return nil, errors.Wrap(err, "ch.GetEmbeddedBackupPath")
+	}
+	// backup could be created with --env CLICKHOUSE_USE_EMBEDDED_BACKUP_RESTORE=1, https://github.com/Altinity/clickhouse-backup/issues/1671
+	if !b.cfg.ClickHouse.UseEmbeddedBackupRestore {
+		backupMetafileLocalPaths = append(backupMetafileLocalPaths, path.Join(b.embeddedBackupDataPath(disks), backupName, "metadata.json"))
 	}
 	for _, metadataPath := range backupMetafileLocalPaths {
 		backupMetadataBody, err = os.ReadFile(metadataPath)
@@ -318,7 +310,12 @@ func (b *Backuper) restorePrologue(ctx context.Context, backupName, tablePattern
 	if backupMetadata.CAS != nil && !backupMetadata.CAS.Handoff {
 		return nil, cas.ErrCASBackup
 	}
-	b.isEmbedded = strings.Contains(backupMetadata.Tags, "embedded")
+	b.isEmbedded = b.setEmbeddedBackupDataPathByTags(backupMetadata.Tags, disks)
+	if doRestoreData {
+		if err = b.checkDisksConsistency(disks, b.isEmbedded); err != nil {
+			return nil, err
+		}
+	}
 	if b.isEmbedded {
 		if err = b.resolveEmbeddedClusterShardReplica(ctx); err != nil {
 			return nil, errors.Wrap(err, "resolveEmbeddedClusterShardReplica")
@@ -411,7 +408,7 @@ func (b *Backuper) restorePrologue(ctx context.Context, backupName, tablePattern
 		switch {
 		case backupMetadata.RequiredBackup != "":
 			dstReason = fmt.Sprintf("backup requires %s", backupMetadata.RequiredBackup)
-		case b.cfg.ClickHouse.UseEmbeddedBackupRestore && b.cfg.ClickHouse.EmbeddedBackupDisk == "":
+		case b.isEmbedded && b.cfg.ClickHouse.EmbeddedBackupDisk == "":
 			dstReason = "embedded backup without `embedded_backup_disk`"
 		case doRestoreData:
 			dstReason = b.objectDiskRestoreReason(disks, backupMetadata)
@@ -500,6 +497,13 @@ func (b *Backuper) restorePrologue(ctx context.Context, backupName, tablePattern
 		}
 	}
 
+	// do not create UDF when use --data, --rbac-only, --configs-only flags, https://github.com/Altinity/clickhouse-backup/issues/697
+	// create UDF before tables, DEFAULT expressions and materialized views could use it, https://github.com/Altinity/clickhouse-backup/issues/1636
+	if (schemaOnly || (schemaOnly == dataOnly)) && !b.embeddedClusterWorkerSkipsDDL() {
+		if err = b.restoreFunctions(ctx, backupMetadata, dropExists); err != nil {
+			return nil, errors.Wrap(err, "restoreFunctions")
+		}
+	}
 	if schemaOnly || dropExists || (schemaOnly == dataOnly) {
 		// Safety check: prevent accidental data loss when restore_schema_on_cluster is set
 		// via config but RESTORE_SCHEMA_ON_CLUSTER env var is empty, and --rm/--drop is not provided.
@@ -543,32 +547,6 @@ func (b *Backuper) restorePrologue(ctx context.Context, backupName, tablePattern
 	result.dataTablesForRestore = dataTablesForRestore
 	result.existingTablesSnapshot = existingTablesSnapshot
 	return result, nil
-}
-
-func (b *Backuper) restoreFunctions(ctx context.Context, backupMetadata metadata.BackupMetadata) error {
-	// https://github.com/Altinity/clickhouse-backup/issues/1123
-	onCluster := b.cfg.General.RestoreSchemaOnCluster
-	if onCluster != "" && len(backupMetadata.Functions) > 0 {
-		configFile, doc, configErr := b.ch.ParseXML(ctx, "config.xml")
-		if configErr != nil {
-			return errors.Wrapf(configErr, "can't parse %s", configFile)
-		}
-		userDefinedKeeperPathNode := doc.SelectElement("//user_defined_zookeeper_path")
-		if userDefinedKeeperPathNode != nil {
-			userDefinedKeeperPath := strings.Trim(userDefinedKeeperPathNode.InnerText(), " \t\r\n")
-			if userDefinedKeeperPath != "" {
-				log.Warn().Msgf("%s contains <user_defined_zookeeper_path>%s</user_defined_zookeeper_path> ON CLUSTER '%s' will ignored during functions restore", configFile, userDefinedKeeperPath, onCluster)
-				onCluster = ""
-			}
-		}
-	}
-
-	for _, function := range backupMetadata.Functions {
-		if funcErr := b.ch.CreateUserDefinedFunction(function.Name, function.CreateQuery, onCluster); funcErr != nil {
-			return errors.Wrap(funcErr, "CreateUserDefinedFunction")
-		}
-	}
-	return nil
 }
 
 func (b *Backuper) getTablesForRestoreLocal(ctx context.Context, backupName string, metadataPath string, tablePattern string, dropTable bool, partitions []string) (ListOfTables, map[metadata.TableTitle][]string, error) {
@@ -694,6 +672,29 @@ func (b *Backuper) executeShellCommandWithTimeout(ctx context.Context, cmd strin
 
 var CreateDatabaseRE = regexp.MustCompile(`(?m)^CREATE DATABASE (\s*)(\S+)(\s*)(.*)`)
 
+func dropDatabaseQuery(targetDB, onCluster string, ignoreDependencies bool, version int, liftSizeLimit bool) string {
+	if onCluster != "" {
+		onCluster = fmt.Sprintf(" ON CLUSTER '%s'", onCluster)
+	}
+	// https://github.com/Altinity/clickhouse-backup/issues/651
+	var settings []string
+	if ignoreDependencies && version >= 21012000 {
+		settings = append(settings, "check_table_dependencies=0")
+	}
+	if liftSizeLimit {
+		settings = append(settings, "max_table_size_to_drop=0")
+	}
+	settingsSQL := ""
+	if len(settings) > 0 {
+		settingsSQL = "SETTINGS " + strings.Join(settings, ", ")
+	}
+	syncSQL := ""
+	if version > 20011000 {
+		syncSQL = "SYNC"
+	}
+	return fmt.Sprintf("DROP DATABASE IF EXISTS `%s` %s %s %s", targetDB, onCluster, syncSQL, settingsSQL)
+}
+
 func (b *Backuper) restoreEmptyDatabase(ctx context.Context, targetDB, tablePattern string, database metadata.DatabasesMeta, dropTable, schemaOnly, ignoreDependencies bool, version int) error {
 	// https://github.com/Altinity/clickhouse-backup/issues/583
 	// https://github.com/Altinity/clickhouse-backup/issues/663
@@ -711,28 +712,9 @@ func (b *Backuper) restoreEmptyDatabase(ctx context.Context, targetDB, tablePatt
 	// recovers from database DDL log concurrently with following DROP/CREATE TABLE, tables are dropped later in dropExistsTables
 	// and these DROP TABLE are replicated, https://github.com/Altinity/clickhouse-backup/issues/1611
 	if schemaOnly && dropTable && (b.cfg.General.RestoreSchemaOnCluster != "" || !strings.HasPrefix(database.Engine, "Replicated")) {
-		onCluster := ""
-		if b.cfg.General.RestoreSchemaOnCluster != "" {
-			onCluster = fmt.Sprintf(" ON CLUSTER '%s'", b.cfg.General.RestoreSchemaOnCluster)
-		}
-		// https://github.com/Altinity/clickhouse-backup/issues/651
-		settings := ""
-		if ignoreDependencies {
-			if version >= 21012000 {
-				settings = "SETTINGS check_table_dependencies=0"
-			}
-		}
-		syncSQL := ""
-		if version > 20011000 {
-			syncSQL = "SYNC"
-		}
-		var f *os.File
-		var createErr error
-		if f, createErr = os.Create(path.Join(b.DefaultDataPath, "/flags/force_drop_table")); createErr != nil {
-			return errors.Wrap(createErr, "create force_drop_table flag")
-		}
-		_ = f.Close()
-		if err := b.ch.QueryContext(ctx, fmt.Sprintf("DROP DATABASE IF EXISTS `%s` %s %s %s", targetDB, onCluster, syncSQL, settings)); err != nil {
+		if err := b.ch.DropWithoutSizeLimit(ctx, version, b.DefaultDataPath, func(liftSizeLimit bool) string {
+			return dropDatabaseQuery(targetDB, b.cfg.General.RestoreSchemaOnCluster, ignoreDependencies, version, liftSizeLimit)
+		}); err != nil {
 			return errors.Wrap(err, "drop database")
 		}
 
@@ -840,6 +822,16 @@ func (b *Backuper) restoreRBAC(ctx context.Context, backupName string, disks []c
 	ignoredSQLFiles, ignoredKeeperUuids, err := b.restoreRBACResolveAllConflicts(ctx, backupName, accessPath, version, k, hasLocalUserDirectory, replicatedUserDirectories, dropExists)
 	if err != nil {
 		return errors.Wrap(err, "restoreRBACResolveAllConflicts")
+	}
+
+	// both local directory and in keeper. Ignore duplicate RBAC objects
+	// https://github.com/Altinity/clickhouse-backup/issues/1666
+	if hasLocalUserDirectory != hasReplicatedUserDirectory {
+		duplicatedSQLFiles, findErr := b.findRBACSQLFilesDuplicatedInKeeperDump(sqlFiles, jsonLFiles)
+		if findErr != nil {
+			return errors.Wrap(findErr, "findRBACSQLFilesDuplicatedInKeeperDump")
+		}
+		ignoredSQLFiles = append(ignoredSQLFiles, duplicatedSQLFiles...)
 	}
 
 	if hasLocalUserDirectory {
@@ -1081,15 +1073,12 @@ func (b *Backuper) isRBACExists(ctx context.Context, kind string, name string, a
 	return false, "", nil
 }
 
-// https://github.com/Altinity/clickhouse-backup/issues/930
-var needQuoteRBACRE = regexp.MustCompile(`[^0-9a-zA-Z_]`)
-
 func (b *Backuper) dropExistsRBAC(ctx context.Context, kind string, name string, accessPath string, rbacType string, rbacObjectIds []string, k *keeper.Keeper) error {
 	//sql
 	if rbacType == "sql" {
-		// https://github.com/Altinity/clickhouse-backup/issues/930
-		if needQuoteRBACRE.MatchString(name) && !strings.HasPrefix(name, "`") && !strings.HasPrefix(name, `"`) && !strings.HasPrefix(name, "'") && !strings.Contains(name, " ON ") {
-			name = "`" + name + "`"
+		// https://github.com/Altinity/clickhouse-backup/issues/930, policy name from detectRBACObject is already quoted
+		if kind != "ROW POLICY" && kind != "MASKING POLICY" {
+			name = quoteRBACIdentifier(name)
 		}
 		dropSQL := fmt.Sprintf("DROP %s IF EXISTS %s", kind, name)
 		if err := b.ch.QueryContext(ctx, dropSQL); err != nil {
@@ -1158,12 +1147,8 @@ func (b *Backuper) detectRBACObject(sql string) (string, string, error) {
 	for prefix, k := range prefixes {
 		if strings.HasPrefix(sql, prefix) {
 			kind = k
-			// Extract the name from the SQL query.
-			if semicolonIdx := strings.Index(sql, ";"); semicolonIdx >= 0 {
-				name = strings.TrimSpace(strings.TrimPrefix(sql[:semicolonIdx], prefix))
-			} else {
-				name = strings.TrimSpace(strings.TrimPrefix(sql, prefix))
-			}
+			// Extract the name from the SQL query, back quoted name can contain `;`
+			name = strings.TrimSpace(strings.TrimPrefix(sql, prefix))
 			break
 		}
 	}
@@ -1173,22 +1158,73 @@ func (b *Backuper) detectRBACObject(sql string) (string, string, error) {
 		detectErr = errors.Errorf("unable to detect RBAC object kind from SQL query: %s", sql)
 		return kind, name, detectErr
 	}
-	names := strings.SplitN(name, " ", 2)
-	if len(names) > 1 && strings.HasPrefix(names[1], "ON ") {
-		names = strings.SplitN(name, " ", 4)
-		name = strings.Join(names[0:3], " ")
-	} else {
-		name = names[0]
+	name, rest := cutRBACIdentifier(name)
+	// policy name is `<short_name> ON [<database>.]<table>`, the same as system.row_policies.name
+	// and keeper name index, look src/Access/Common/RowPolicyDefs.cpp RowPolicyName::toString
+	if (kind == "ROW POLICY" || kind == "MASKING POLICY") && name != "" && strings.HasPrefix(rest, " ON ") {
+		table, rest := cutRBACIdentifier(strings.TrimPrefix(rest, " ON "))
+		name = quoteRBACIdentifier(name) + " ON "
+		if strings.HasPrefix(rest, ".") {
+			name += quoteRBACIdentifier(table) + "."
+			table, _ = cutRBACIdentifier(strings.TrimPrefix(rest, "."))
+		}
+		if table == "*" {
+			name += table
+		} else {
+			name += quoteRBACIdentifier(table)
+		}
 	}
-	if kind != "ROW POLICY" && kind != "MASKING POLICY" {
-		name = strings.Trim(name, "`")
-	}
-	name = strings.TrimSpace(name)
 	if name == "" {
 		detectErr = errors.Errorf("unable to detect RBAC object name from SQL query: %s", sql)
 		return kind, name, detectErr
 	}
 	return kind, name, detectErr
+}
+
+// cutRBACIdentifier - cut one identifier from the beginning of sql, returns it unquoted and the rest of sql,
+// clickhouse-server writes it with backQuoteIfNeed, look src/IO/WriteHelpers.h writeAnyQuotedString
+func cutRBACIdentifier(sql string) (string, string) {
+	if !strings.HasPrefix(sql, "`") {
+		if end := strings.IndexAny(sql, " .;\n"); end >= 0 {
+			return sql[:end], sql[end:]
+		}
+		return sql, ""
+	}
+	var identifier strings.Builder
+	for i := 1; i < len(sql); i++ {
+		switch sql[i] {
+		case '`':
+			return identifier.String(), sql[i+1:]
+		case '\\':
+			if i+1 < len(sql) {
+				i++
+				if unescaped, isExists := rbacUnescapeChars[sql[i]]; isExists {
+					identifier.WriteByte(unescaped)
+					continue
+				}
+			}
+		}
+		identifier.WriteByte(sql[i])
+	}
+	return identifier.String(), ""
+}
+
+var rbacUnescapeChars = map[byte]byte{'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t', '0': 0}
+
+var rbacBareIdentifierRE = regexp.MustCompile(`^[a-zA-Z_][0-9a-zA-Z_]*$`)
+
+// rbacQuotedKeywords - identifiers which clickhouse-server back quotes, look src/IO/WriteHelpers.cpp writeProbablyQuotedStringImpl
+var rbacQuotedKeywords = map[string]struct{}{
+	"inf": {}, "infinity": {}, "nan": {}, "true": {}, "false": {}, "null": {}, "distinct": {}, "all": {}, "some": {}, "table": {}, "select": {},
+	"cube": {}, "rollup": {}, "recursive": {}, "from": {}, "top": {}, "values": {}, "not": {}, "as": {}, "interval": {}, "strict": {},
+}
+
+// quoteRBACIdentifier - same as backQuoteIfNeed in clickhouse-server
+func quoteRBACIdentifier(identifier string) string {
+	if _, isKeyword := rbacQuotedKeywords[strings.ToLower(identifier)]; rbacBareIdentifierRE.MatchString(identifier) && !isKeyword {
+		return identifier
+	}
+	return "`" + strings.NewReplacer("\\", "\\\\", "`", "\\`", "\b", "\\b", "\f", "\\f", "\n", "\\n", "\r", "\\r", "\t", "\\t", "\x00", "\\0").Replace(identifier) + "`"
 }
 
 // @todo think about restore RBAC from replicated to local *.sql
@@ -1831,7 +1867,7 @@ func (b *Backuper) RestoreSchema(ctx context.Context, backupName string, backupM
 	}
 	var restoreErr error
 	if b.isEmbedded {
-		restoreErr = b.restoreSchemaEmbedded(ctx, backupName, backupMetadata, disks, tablesForRestore, version)
+		restoreErr = b.restoreSchemaEmbedded(ctx, backupName, backupMetadata, disks, tablesForRestore, databaseEnginesForRestore, version)
 	} else {
 		restoreErr = b.restoreSchemaRegular(ctx, tablesForRestore, databaseEnginesForRestore, version, schemaAsAttach)
 	}
@@ -1880,7 +1916,7 @@ var UUIDWithMergeTreeRE = regexp.MustCompile(`^(.+)(UUID)(\s+)'([^']+)'(.+)({uui
 
 var emptyReplicatedMergeTreeRE = regexp.MustCompile(`(?m)Replicated(MergeTree|ReplacingMergeTree|SummingMergeTree|AggregatingMergeTree|CollapsingMergeTree|VersionedCollapsingMergeTree|GraphiteMergeTree)\s*(\(([^']*)\)|(\w+))(.*)`)
 
-func (b *Backuper) restoreSchemaEmbedded(ctx context.Context, backupName string, backupMetadata metadata.BackupMetadata, disks []clickhouse.Disk, tablesForRestore ListOfTables, version int) error {
+func (b *Backuper) restoreSchemaEmbedded(ctx context.Context, backupName string, backupMetadata metadata.BackupMetadata, disks []clickhouse.Disk, tablesForRestore ListOfTables, databaseEnginesForRestore map[string]string, version int) error {
 	var err error
 	if tablesForRestore == nil || len(tablesForRestore) == 0 {
 		if !b.cfg.General.AllowEmptyBackups {
@@ -1892,7 +1928,9 @@ func (b *Backuper) restoreSchemaEmbedded(ctx context.Context, backupName string,
 	if b.cfg.ClickHouse.EmbeddedBackupDisk != "" {
 		err = b.fixEmbeddedMetadataLocal(ctx, backupName, backupMetadata, disks, version)
 	} else {
-		err = b.fixEmbeddedMetadataRemote(ctx, backupName, version)
+		if err = b.fixEmbeddedMetadataRemote(ctx, backupName, version); err == nil && !b.EmbeddedOnClusterWorker {
+			err = b.updateEmbeddedRemoteManifest(ctx, backupName)
+		}
 	}
 	if err != nil {
 		return errors.Wrap(err, "fixEmbeddedMetadata")
@@ -1902,7 +1940,32 @@ func (b *Backuper) restoreSchemaEmbedded(ctx context.Context, backupName string,
 		log.Info().Msgf("--%s: %s metadata fixed, skip RESTORE SQL", embeddedOnClusterWorkerFlag, b.embeddedClusterPrefix)
 		return nil
 	}
+	if err = b.createMappedDatabasesForEmbedded(tablesForRestore, databaseEnginesForRestore, version); err != nil {
+		return err
+	}
 	return b.restoreEmbedded(ctx, backupName, true, false, version, tablesForRestore, nil)
+}
+
+// createMappedDatabasesForEmbedded - RESTORE ... AS doesn't create mapped target database which is absent in backup,
+// create it like restoreSchemaRegular does, https://github.com/Altinity/clickhouse-backup/issues/1658
+func (b *Backuper) createMappedDatabasesForEmbedded(tablesForRestore ListOfTables, databaseEnginesForRestore map[string]string, version int) error {
+	isDatabaseCreated := common.EmptyMap{}
+	for _, schema := range tablesForRestore {
+		if _, isCreated := isDatabaseCreated[schema.Database]; isCreated || schema.OriginalDatabase == "" || schema.OriginalDatabase == schema.Database {
+			continue
+		}
+		var createDbErr error
+		if version > 20008000 && databaseEnginesForRestore[schema.Database] != "" {
+			createDbErr = b.ch.CreateDatabaseWithEngine(schema.Database, databaseEnginesForRestore[schema.Database], b.cfg.General.RestoreSchemaOnCluster, version)
+		} else {
+			createDbErr = b.ch.CreateDatabase(schema.Database, b.cfg.General.RestoreSchemaOnCluster)
+		}
+		if createDbErr != nil {
+			return errors.Wrapf(createDbErr, "can't create database '%s'", schema.Database)
+		}
+		isDatabaseCreated[schema.Database] = struct{}{}
+	}
+	return nil
 }
 
 func (b *Backuper) fixEmbeddedMetadataRemote(ctx context.Context, backupName string, chVersion int) error {
@@ -2031,11 +2094,11 @@ func (b *Backuper) fixEmbeddedMetadataSQLQuery(ctx context.Context, sqlBytes []b
 			sqlQuery = UUIDWithMergeTreeRE.ReplaceAllString(sqlQuery, "$1$2$3'$4'$5$4$7")
 		} else {
 			log.Warn().Msgf("%s contains `{uuid}` macro, will replace to `{database}/{table}` see https://github.com/ClickHouse/ClickHouse/issues/42709 for details", filePath)
-			database, err := url.QueryUnescape(filePathParts[len(filePathParts)-3])
+			database, err := url.QueryUnescape(filePathParts[len(filePathParts)-2])
 			if err != nil {
 				return "", false, errors.Wrap(err, "QueryUnescape database")
 			}
-			table, err := url.QueryUnescape(filePathParts[len(filePathParts)-2])
+			table, err := url.QueryUnescape(strings.TrimSuffix(filePathParts[len(filePathParts)-1], ".sql"))
 			if err != nil {
 				return "", false, errors.Wrap(err, "QueryUnescape table")
 			}
@@ -2054,11 +2117,11 @@ func (b *Backuper) fixEmbeddedMetadataSQLQuery(ctx context.Context, sqlBytes []b
 		if err != nil {
 			return "", false, errors.Wrap(err, "GetPreprocessedXMLSettings for replica")
 		}
-		database, err := url.QueryUnescape(filePathParts[len(filePathParts)-3])
+		database, err := url.QueryUnescape(filePathParts[len(filePathParts)-2])
 		if err != nil {
 			return "", false, errors.Wrap(err, "QueryUnescape database")
 		}
-		table, err := url.QueryUnescape(filePathParts[len(filePathParts)-2])
+		table, err := url.QueryUnescape(strings.TrimSuffix(filePathParts[len(filePathParts)-1], ".sql"))
 		if err != nil {
 			return "", false, errors.Wrap(err, "QueryUnescape table")
 		}
@@ -2762,6 +2825,18 @@ func (b *Backuper) restoreDataRegularByParts(ctx context.Context, backupName str
 	backupTable.Database = origDatabase
 	backupTable.Table = origTable
 
+	attachParts := !replicatedCopyToDetached || !strings.Contains(dstTable.Engine, "Replicated")
+	// before 25.4 ClickHouse rejects ATTACH PART for a table whose storage policy has a plain/plain_rewritable disk,
+	// wherever its parts are, https://github.com/ClickHouse/ClickHouse/commit/b2a1123c13e, ATTACH TABLE works there
+	if attachParts && b.isTableOnPlainDisks(&dstTable, disks) && len(b.filterOutPlainDiskParts(backupMetadata, backupTable).Parts) > 0 {
+		version, versionErr := b.ch.GetVersion(ctx)
+		if versionErr != nil {
+			return errors.Wrap(versionErr, "restoreDataRegularByParts: b.ch.GetVersion")
+		}
+		if version < 25004000 {
+			return errors.Errorf("ClickHouse %d rejects ATTACH PART for `%s`.`%s`, its storage policy has plain/plain_rewritable disks, ClickHouse 25.4+ is required, or set clickhouse.restore_as_attach: true (CLICKHOUSE_RESTORE_AS_ATTACH=true)", version, dstTable.Database, dstTable.Name)
+		}
+	}
 	if err := b.prepareRequiredPartsForRestore(ctx, backupName, backupMetadata, backupTable, diskMap, disks); err != nil {
 		return errors.Wrapf(err, "can't prepare required data parts '%s.%s'", backupTable.Database, backupTable.Table)
 	}
@@ -2790,7 +2865,7 @@ func (b *Backuper) restoreDataRegularByParts(ctx context.Context, backupName str
 	}
 	log.Info().Str("duration", utils.HumanizeDuration(time.Since(start))).Str("size", utils.FormatBytes(uint64(size))).Str("database", backupTable.Database).Str("table", backupTable.Table).Msg("download object_disks finish")
 	// Skip ATTACH PART for Replicated*MergeTree tables if replicatedCopyToDetached is true
-	if !replicatedCopyToDetached || !strings.Contains(dstTable.Engine, "Replicated") {
+	if attachParts {
 		attachTable := metadata.TableMetadata{
 			Database: dstTable.Database,
 			Table:    dstTable.Name,
@@ -2894,6 +2969,11 @@ func (b *Backuper) findRequiredPartLocal(ctx context.Context, backupName string,
 			if requiredPart.Required {
 				return b.findRequiredPartLocal(ctx, requiredBackup.RequiredBackup, *requiredTable, requiredDisk, requiredPart, activeDisk, dbAndTableDir, diskMap, disks)
 			}
+			// a part moved between disks is referenced from another disk, hardlink can't cross filesystems,
+			// download it from remote, see https://github.com/Altinity/clickhouse-backup/issues/1663
+			if requiredActiveDisk != activeDisk {
+				return "", false, nil
+			}
 			diskPath, exists := diskMap[requiredActiveDisk]
 			if !exists {
 				return "", false, errors.Errorf("disk %s not found in diskMap", requiredActiveDisk)
@@ -2923,6 +3003,12 @@ func (b *Backuper) readLocalTableMetadata(backupName, database, table string) (*
 }
 
 func (b *Backuper) downloadRequiredPartForRestore(ctx context.Context, requiredBackup metadata.BackupMetadata, requiredTable metadata.TableMetadata, backupTable metadata.TableMetadata, remoteDisk string, part metadata.Part, activeDisk, dstPath, dbAndTableDir string, diskMap map[string]string) error {
+	// the part is downloaded into the required backup directory and hardlinked from it, https://github.com/Altinity/clickhouse-backup/issues/1634
+	unlockBackupDir, err := lockBackupDir(b.DefaultDataPath, requiredBackup.BackupName)
+	if err != nil {
+		return errors.Wrap(err, "lockBackupDir")
+	}
+	defer unlockBackupDir()
 	requiredFiles, err, found := b.findRestoreRequiredPartRemote(ctx, requiredBackup, backupTable, activeDisk, remoteDisk, part, diskMap)
 	if !found {
 		requiredFiles, err, found = b.findRestoreRequiredPartRemote(ctx, requiredBackup, backupTable, activeDisk, activeDisk, part, diskMap)
@@ -2963,7 +3049,7 @@ func (b *Backuper) downloadRequiredPartForRestore(ctx context.Context, requiredB
 			return errors.Errorf("%s.%s %s not found on %s", backupTable.Database, backupTable.Table, part.Name, requiredBackup.BackupName)
 		}
 	}
-	diffRemoteFilesCache := map[string]*sync.Mutex{}
+	diffRemoteFilesCache := map[string]*diffRemoteFileDownload{}
 	diffRemoteFilesLock := &sync.Mutex{}
 	for remoteFile, localDir := range requiredFiles {
 		log.Info().Msgf("restore required part download %s -> %s", remoteFile, localDir)
@@ -3144,7 +3230,7 @@ func (b *Backuper) restorePlainDiskParts(ctx context.Context, backupName string,
 					retry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), copyObjectRetryClassifier{b: b})
 					copyObjectErr = retry.RunCtx(ctx, func(ctx context.Context) error {
 						var retryErr error
-						copiedSize, retryErr = object_disk.CopyObject(ctx, diskName, fileSize, srcBucket, srcKey, dstObjectPath)
+						copiedSize, retryErr = object_disk.CopyObject(ctx, diskName, fileSize, srcBucket, srcKey, dstObjectPath, storage.SSECustomerOf(b.dst))
 						return retryErr
 					})
 				}
@@ -3403,7 +3489,7 @@ func (b *Backuper) downloadObjectDiskParts(ctx context.Context, backupName strin
 								retry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), b)
 								copyObjectErr = retry.RunCtx(downloadCtx, func(ctx context.Context) error {
 									var retryErr error
-									copiedSize, retryErr = object_disk.CopyObject(downloadCtx, dstDiskName, storageObject.ObjectSize, srcBucket, srcKey, dstObjectPath)
+									copiedSize, retryErr = object_disk.CopyObject(downloadCtx, dstDiskName, storageObject.ObjectSize, srcBucket, srcKey, dstObjectPath, storage.SSECustomerOf(b.dst))
 									return retryErr
 								})
 								if copyObjectErr != nil {
@@ -3412,7 +3498,7 @@ func (b *Backuper) downloadObjectDiskParts(ctx context.Context, backupName strin
 							} else {
 								copyObjectErr = nil
 								if srcBucket != "" && !isCopyFailed.Load() {
-									copiedSize, copyObjectErr = object_disk.CopyObject(downloadCtx, dstDiskName, storageObject.ObjectSize, srcBucket, srcKey, dstObjectPath)
+									copiedSize, copyObjectErr = object_disk.CopyObject(downloadCtx, dstDiskName, storageObject.ObjectSize, srcBucket, srcKey, dstObjectPath, storage.SSECustomerOf(b.dst))
 									if copyObjectErr != nil {
 										isCopyFailed.Store(true)
 										log.Warn().Msgf("object_disk.CopyObject `%s`.`%s` error: %v, will try streaming via local memory (possible high network traffic)", backupTable.Database, backupTable.Table, copyObjectErr)
@@ -3751,6 +3837,28 @@ func (b *Backuper) changeTablePatternFromRestoreMapping(tablePattern, objType st
 	return tablePattern
 }
 
+// embeddedRestoreObjectSQL builds the "<kind> `db`.`table`" (optionally "... AS `db`.`table`")
+// prefix for one object in an embedded RESTORE statement. When restore-database-mapping or
+// restore-table-mapping has rewritten the table to a new location, OriginalDatabase/
+// OriginalTable still hold the names as they exist INSIDE the backup, so we address the object
+// by its original name and rename it with AS to the target. Without the AS clause the native
+// RESTORE looks up the (target) name inside the backup and fails with
+// "code: 605 Table ... not found in backup".
+func embeddedRestoreObjectSQL(kind string, t *metadata.TableMetadata) string {
+	originDB := t.Database
+	if t.OriginalDatabase != "" {
+		originDB = t.OriginalDatabase
+	}
+	originTable := t.Table
+	if t.OriginalTable != "" {
+		originTable = t.OriginalTable
+	}
+	if originDB != t.Database || originTable != t.Table {
+		return fmt.Sprintf("%s `%s`.`%s` AS `%s`.`%s`", kind, originDB, originTable, t.Database, t.Table)
+	}
+	return fmt.Sprintf("%s `%s`.`%s`", kind, t.Database, t.Table)
+}
+
 func (b *Backuper) restoreEmbedded(ctx context.Context, backupName string, schemaOnly, dataOnly bool, version int, tablesForRestore ListOfTables, partitionsNameList map[metadata.TableTitle][]string) error {
 	tablesSQL := ""
 	l := len(tablesForRestore)
@@ -3760,11 +3868,7 @@ func (b *Backuper) restoreEmbedded(ctx context.Context, backupName string, schem
 			if strings.Contains(t.Query, " DICTIONARY ") {
 				kind = "DICTIONARY"
 			}
-			if newDb, isMapped := b.cfg.General.RestoreDatabaseMapping[t.Database]; isMapped {
-				tablesSQL += fmt.Sprintf("%s `%s`.`%s` AS `%s`.`%s`", kind, t.Database, t.Table, newDb, t.Table)
-			} else {
-				tablesSQL += fmt.Sprintf("%s `%s`.`%s`", kind, t.Database, t.Table)
-			}
+			tablesSQL += embeddedRestoreObjectSQL(kind, t)
 
 			if strings.Contains(t.Query, " VIEW ") {
 				kind = "VIEW"

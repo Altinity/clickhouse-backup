@@ -182,7 +182,7 @@ func (b *Backuper) RemoveBackupLocalOnCluster(ctx context.Context, backupName st
 	if err = b.RemoveBackupLocal(ctx, backupName, nil, force); err != nil {
 		return err
 	}
-	if clusterName != "" && b.embeddedClusterInitiator() {
+	if clusterName != "" && b.embeddedClusterInitiator(true) {
 		return b.deleteLocalOnEmbeddedClusterWorkers(ctx, backupName)
 	}
 	return nil
@@ -291,7 +291,6 @@ func (b *Backuper) RemoveBackupLocal(ctx context.Context, backupName string, dis
 	if err != nil {
 		return errors.Wrap(err, "b.GetLocalBackups")
 	}
-	hasObjectDisks := b.hasObjectDisksLocal(backupList, backupName, disks)
 	var backup *LocalBackup
 	for _, item := range backupList {
 		if item.BackupName == backupName {
@@ -315,6 +314,26 @@ func (b *Backuper) RemoveBackupLocal(ctx context.Context, backupName string, dis
 			)
 		}
 	}
+	if err = b.removeBackupLocal(ctx, *backup, backupList, disks); err != nil {
+		return err
+	}
+	log.Info().Str("operation", "delete").
+		Str("location", "local").
+		Str("backup", backupName).
+		Str("duration", utils.HumanizeDuration(time.Since(start))).
+		Msg("done")
+	return nil
+}
+
+// removeBackupLocal deletes backup from local disks, b.dst and b.isEmbedded of the caller are kept,
+// ClickHouse connection and backupList are provided by the caller
+func (b *Backuper) removeBackupLocal(ctx context.Context, backup LocalBackup, backupList []LocalBackup, disks []clickhouse.Disk) error {
+	backupName := backup.BackupName
+	prevDst, prevIsEmbedded := b.dst, b.isEmbedded
+	defer func() {
+		b.dst, b.isEmbedded = prevDst, prevIsEmbedded
+	}()
+	hasObjectDisks := b.hasObjectDisksLocal(backupList, backupName, disks)
 	b.isEmbedded = strings.Contains(backup.Tags, "embedded")
 	if hasObjectDisks || (b.isEmbedded && b.cfg.ClickHouse.EmbeddedBackupDisk == "") {
 		bd, err := storage.NewBackupDestination(ctx, b.cfg, b.ch, backupName)
@@ -332,7 +351,7 @@ func (b *Backuper) RemoveBackupLocal(ctx context.Context, backupName string, dis
 		}()
 		b.dst = bd
 	}
-	err = b.cleanEmbeddedAndObjectDiskLocalIfSameRemoteNotPresent(ctx, backupName, disks, *backup, hasObjectDisks)
+	err := b.cleanEmbeddedAndObjectDiskLocalIfSameRemoteNotPresent(ctx, backupName, disks, backup, hasObjectDisks)
 	if err != nil {
 		return errors.Wrap(err, "cleanEmbeddedAndObjectDiskLocalIfSameRemoteNotPresent")
 	}
@@ -350,11 +369,6 @@ func (b *Backuper) RemoveBackupLocal(ctx context.Context, backupName string, dis
 			return errors.Wrap(err, "os.RemoveAll backupPath")
 		}
 	}
-	log.Info().Str("operation", "delete").
-		Str("location", "local").
-		Str("backup", backupName).
-		Str("duration", utils.HumanizeDuration(time.Since(start))).
-		Msg("done")
 	return nil
 }
 
@@ -375,6 +389,10 @@ func (b *Backuper) removeTableLocal(backupName string, dbAndTableDir string, dis
 }
 
 func (b *Backuper) cleanEmbeddedAndObjectDiskLocalIfSameRemoteNotPresent(ctx context.Context, backupName string, disks []clickhouse.Disk, backup LocalBackup, hasObjectDisks bool) error {
+	// nothing to clean outside local disks, skip listing remote backups
+	if !hasObjectDisks && !b.isEmbedded {
+		return nil
+	}
 	skip, err := b.skipIfTheSameRemoteBackupPresent(ctx, backup.BackupName, backup.Tags)
 	log.Debug().Str("backupName", backup.BackupName).Str("tags", backup.Tags).Msgf("b.skipIfTheSameRemoteBackupPresent return skip=%v", skip)
 	if err != nil {
@@ -384,8 +402,7 @@ func (b *Backuper) cleanEmbeddedAndObjectDiskLocalIfSameRemoteNotPresent(ctx con
 	if !skip && !b.EmbeddedOnClusterWorker && (hasObjectDisks || (b.isEmbedded && b.cfg.ClickHouse.EmbeddedBackupDisk == "")) {
 		startTime := time.Now()
 		if deletedKeys, deleteErr := b.cleanBackupObjectDisks(ctx, backupName); deleteErr != nil {
-			log.Warn().Msgf("b.cleanBackupObjectDisks return error: %v", deleteErr)
-			return err
+			return errors.Wrap(deleteErr, "b.cleanBackupObjectDisks")
 		} else {
 			log.Info().Str("backup", backupName).Str("duration", utils.HumanizeDuration(time.Since(startTime))).Msgf("cleanBackupObjectDisks deleted %d keys", deletedKeys)
 		}
@@ -464,30 +481,34 @@ func (b *Backuper) cleanLocalEmbedded(ctx context.Context, backup LocalBackup, d
 				return errors.Wrap(err, "object_disk.InitCredentialsAndConnections")
 			}
 			backupPath := path.Join(disk.Path, backup.BackupName)
-			if err := filepath.Walk(backupPath, func(filePath string, info fs.FileInfo, err error) error {
-				if err != nil {
-					return err
-				}
-				relativePath, err := filepath.Rel(backupPath, filePath)
-				if err != nil {
-					return errors.Wrap(err, "filepath.Rel backupPath")
-				}
-				if !info.IsDir() && shouldCleanEmbeddedFile(relativePath) && !strings.HasPrefix(filePath, path.Join(backupPath, "access")) {
-					log.Debug().Msgf("object_disk.ReadMetadataFromFile(%s)", filePath)
-					meta, err := object_disk.ReadMetadataFromFile(filePath)
-					if err != nil {
-						return errors.Wrap(err, "object_disk.ReadMetadataFromFile")
-					}
-					for _, o := range meta.StorageObjects {
-						err = object_disk.DeleteFile(ctx, b.cfg.ClickHouse.EmbeddedBackupDisk, o.ObjectPath)
+			err := b.cleanEmbeddedFiles(ctx,
+				func(ctx context.Context, emit func(string) error) error {
+					return filepath.Walk(backupPath, func(filePath string, info fs.FileInfo, err error) error {
 						if err != nil {
-							return errors.Wrap(err, "object_disk.DeleteFile")
+							return err
 						}
+						if err = ctx.Err(); err != nil {
+							return err
+						}
+						relativePath, err := filepath.Rel(backupPath, filePath)
+						if err != nil {
+							return errors.Wrap(err, "filepath.Rel backupPath")
+						}
+						if !info.IsDir() && shouldCleanEmbeddedFile(relativePath) && !strings.HasPrefix(filePath, path.Join(backupPath, "access")) {
+							return emit(filePath)
+						}
+						return nil
+					})
+				},
+				func(ctx context.Context, name string, emit func(string) error) error {
+					reader, err := os.Open(name)
+					if err != nil {
+						return err
 					}
-				}
-				return nil
-			}); err != nil {
-				return errors.Wrap(err, "filepath.Walk backupPath")
+					return readEmbeddedObjectKeys(reader, name, emit)
+				})
+			if err != nil {
+				return errors.Wrap(err, "cleanLocalEmbedded")
 			}
 		}
 	}
@@ -712,39 +733,29 @@ func (b *Backuper) cleanRemoteEmbedded(ctx context.Context, backup storage.Backu
 	if err := object_disk.InitCredentialsAndConnections(ctx, b.ch, b.cfg, b.cfg.ClickHouse.EmbeddedBackupDisk); err != nil {
 		return errors.Wrap(err, "object_disk.InitCredentialsAndConnections")
 	}
-	return b.dst.Walk(ctx, backup.BackupName+"/", true, func(ctx context.Context, f storage.RemoteFile) error {
-		if !shouldCleanEmbeddedFile(f.Name()) {
-			return nil
-		}
-		remotePath := path.Join(backup.BackupName, f.Name())
-		if extension, compressed := config.ArchiveExtensions[backup.DataFormat]; compressed && strings.HasSuffix(f.Name(), "."+extension) {
-			return b.dst.WalkCompressedStream(ctx, remotePath, func(ctx context.Context, name string, content io.Reader) error {
-				// Every file inside a native data archive is an object-disk pointer,
-				// including serialization.json. WalkCompressedStream closes each entry.
-				return b.cleanEmbeddedObjectsFromReader(ctx, io.NopCloser(content), name)
+	return b.cleanEmbeddedFiles(ctx,
+		func(ctx context.Context, emit func(string) error) error {
+			return b.dst.Walk(ctx, backup.BackupName+"/", true, func(ctx context.Context, f storage.RemoteFile) error {
+				if !shouldCleanEmbeddedFile(f.Name()) {
+					return nil
+				}
+				return emit(path.Join(backup.BackupName, f.Name()))
 			})
-		}
-		r, err := b.dst.GetFileReader(ctx, remotePath)
-		if err != nil {
-			return errors.Wrap(err, "b.dst.GetFileReader")
-		}
-		return b.cleanEmbeddedObjectsFromReader(ctx, r, f.Name())
-	})
-}
-
-func (b *Backuper) cleanEmbeddedObjectsFromReader(ctx context.Context, reader io.ReadCloser, name string) error {
-	log.Debug().Msgf("object_disk.ReadMetadataFromReader(%s)", name)
-	// ReadMetadataFromReader closes the reader on both success and failure.
-	meta, err := object_disk.ReadMetadataFromReader(reader, name)
-	if err != nil {
-		return errors.Wrapf(err, "object_disk.ReadMetadataFromReader(%s)", name)
-	}
-	for _, object := range meta.StorageObjects {
-		if err = object_disk.DeleteFile(ctx, b.cfg.ClickHouse.EmbeddedBackupDisk, object.ObjectPath); err != nil {
-			return errors.Wrap(err, "object_disk.DeleteFile")
-		}
-	}
-	return nil
+		},
+		func(ctx context.Context, remotePath string, emit func(string) error) error {
+			if extension, compressed := config.ArchiveExtensions[backup.DataFormat]; compressed && strings.HasSuffix(remotePath, "."+extension) {
+				return b.dst.WalkCompressedStream(ctx, remotePath, func(ctx context.Context, name string, content io.Reader) error {
+					// Every file inside a native data archive is an object-disk pointer,
+					// including serialization.json. WalkCompressedStream closes each entry.
+					return readEmbeddedObjectKeys(io.NopCloser(content), name, emit)
+				})
+			}
+			reader, err := b.dst.GetFileReader(ctx, remotePath)
+			if err != nil {
+				return errors.Wrap(err, "b.dst.GetFileReader")
+			}
+			return readEmbeddedObjectKeys(reader, remotePath, emit)
+		})
 }
 
 // cleanBackupObjectDisks - recursive delete <object_disks_path>/<backupName>
@@ -1209,19 +1220,32 @@ func (b *Backuper) findOrphanTopLevelNames(ctx context.Context, bd *storage.Back
 	return out, nil
 }
 
+// cleanPartialRequiredBackup removes local backups without metadata.json left by required parts downloads,
+// a directory locked by another process which still writes into it is skipped, see https://github.com/Altinity/clickhouse-backup/issues/1634
 func (b *Backuper) cleanPartialRequiredBackup(ctx context.Context, disks []clickhouse.Disk, currentBackupName string) error {
-	if localBackups, _, err := b.GetLocalBackups(ctx, disks); err == nil {
-		for _, localBackup := range localBackups {
-			if localBackup.BackupName != currentBackupName && localBackup.DataSize+localBackup.CompressedSize+localBackup.MetadataSize+localBackup.RBACSize == 0 {
-				if err = b.RemoveBackupLocal(ctx, localBackup.BackupName, disks, true); err != nil {
-					return errors.Wrapf(err, "CleanPartialRequiredBackups %s -> RemoveBackupLocal cleaning error", localBackup.BackupName)
-				}
-
-				log.Info().Msgf("CleanPartialRequiredBackups %s deleted", localBackup.BackupName)
-			}
-		}
-	} else {
+	localBackups, _, err := b.GetLocalBackups(ctx, disks)
+	if err != nil {
 		return errors.Wrap(err, "CleanPartialRequiredBackups -> GetLocalBackups cleaning error")
+	}
+	for _, localBackup := range localBackups {
+		if localBackup.BackupName == currentBackupName || localBackup.DataSize+localBackup.CompressedSize+localBackup.MetadataSize+localBackup.RBACSize != 0 {
+			continue
+		}
+		lockPath := backupDirLockPath(b.DefaultDataPath, localBackup.BackupName)
+		lockFile, lockErr := tryLockBackupDirExclusive(b.DefaultDataPath, localBackup.BackupName)
+		if lockErr != nil {
+			return errors.Wrapf(lockErr, "CleanPartialRequiredBackups %s -> tryLockBackupDirExclusive", localBackup.BackupName)
+		}
+		if lockFile == nil {
+			log.Info().Msgf("CleanPartialRequiredBackups %s skipped, another process still works with it", localBackup.BackupName)
+			continue
+		}
+		err = b.removeBackupLocal(ctx, localBackup, localBackups, disks)
+		closeBackupDirLock(lockFile, lockPath)
+		if err != nil {
+			return errors.Wrapf(err, "CleanPartialRequiredBackups %s -> removeBackupLocal cleaning error", localBackup.BackupName)
+		}
+		log.Info().Msgf("CleanPartialRequiredBackups %s deleted", localBackup.BackupName)
 	}
 	return nil
 }

@@ -198,8 +198,12 @@ func TestStop_NotifiesOnceAfterCancel(t *testing.T) {
 	defer srv.Close()
 
 	s := &AsyncStatus{}
-	commandId, _ := s.StartWithCallback("restore my_backup", "op-6", &CallbackConfig{URLs: []string{srv.URL}, Timeout: 2 * time.Second})
-	go s.Stop(commandId, nil)
+	commandId, ctx := s.StartWithCallback("restore my_backup", "op-6", &CallbackConfig{URLs: []string{srv.URL}, Timeout: 2 * time.Second})
+	// command goroutine returns only after Cancel, otherwise Stop may win and Cancel can't find the command
+	go func() {
+		<-ctx.Done()
+		s.Stop(commandId, nil)
+	}()
 	_, err := s.Cancel("restore my_backup", errors.New("canceled by user"))
 	r.NoError(err)
 

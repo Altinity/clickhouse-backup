@@ -80,6 +80,8 @@ type Backuper struct {
 	DryRun bool
 	// DryRunResult holds the report produced when DryRun is set, so REST API handlers can read it after the command returns
 	DryRunResult *DryRunReport
+	// tablesWarnings - warnings of `tables` about a backup, started from the API they go to the error column of the status row, see issues/1688
+	tablesWarnings []string
 	// EmbeddedOnClusterWorker - run only the node local part of an embedded BACKUP/RESTORE ON CLUSTER, see issues/928
 	EmbeddedOnClusterWorker bool
 	// skipEmbeddedClusterFanOut - create_remote/restore_remote drive the worker nodes themselves, the inner create/restore must not
@@ -157,11 +159,41 @@ func (b *Backuper) Classify(err error) retrier.Action {
 	}
 	// a missing remote object (404/NoSuchKey/BlobNotFound) will never heal, don't burn the retry budget on it,
 	// see https://github.com/Altinity/clickhouse-backup/issues/1456
+	// the stat of an object this process has just written is the exception, see postUploadStatClassifier
 	if storage.IsNotFoundErr(err) {
 		return retrier.Fail
 	}
 	log.Warn().Err(err).Msgf("Will wait near %s and retry", common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter))
 	return retrier.Retry
+}
+
+// errWithContext wraps err with the context error when ctx is already done, a sibling goroutine failure cancels
+// the errgroup context and the in-flight request then fails with an error which doesn't wrap context.Canceled,
+// e.g. MinIO 499 ClientDisconnected, Classify would log a misleading "Will wait near ... and retry" for it
+func errWithContext(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+		return fmt.Errorf("%w: %w", ctxErr, err)
+	}
+	return err
+}
+
+// postUploadStatClassifier retries object-not-found on the stat of an object this process has just
+// written, the object may take time to become visible after a successful write,
+// see https://github.com/Altinity/clickhouse-backup/issues/1679
+type postUploadStatClassifier struct {
+	b   *Backuper
+	key string
+}
+
+func (c postUploadStatClassifier) Classify(err error) retrier.Action {
+	if err != nil && storage.IsNotFoundErr(err) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		log.Debug().Err(err).Msgf("%s is not visible yet after upload, will wait near %s and retry", c.key, common.AddRandomJitter(c.b.cfg.General.RetriesDuration, c.b.cfg.General.RetriesJitter))
+		return retrier.Retry
+	}
+	return c.b.Classify(err)
 }
 
 // copyObjectRetryClassifier retries transient server-side CopyObject errors but fails fast
@@ -208,12 +240,9 @@ func (b *Backuper) initDisksPathsAndBackupDestination(ctx context.Context, disks
 	diskMap := map[string]string{}
 	for _, disk := range disks {
 		diskMap[disk.Name] = disk.Path
-		if b.cfg.ClickHouse.UseEmbeddedBackupRestore && (disk.IsBackup || disk.Name == b.cfg.ClickHouse.EmbeddedBackupDisk) {
-			b.EmbeddedBackupDataPath = disk.Path
-		}
 	}
-	if b.cfg.ClickHouse.UseEmbeddedBackupRestore && b.EmbeddedBackupDataPath == "" {
-		b.EmbeddedBackupDataPath = b.DefaultDataPath
+	if b.cfg.ClickHouse.UseEmbeddedBackupRestore {
+		b.EmbeddedBackupDataPath = b.embeddedBackupDataPath(disks)
 	}
 	b.DiskToPathMap = diskMap
 	if b.cfg.General.RemoteStorage != "none" && b.cfg.General.RemoteStorage != "custom" {
@@ -244,6 +273,31 @@ func (b *Backuper) CalculateMaxSize(ctx context.Context) error {
 		b.cfg.General.MaxFileSize = maxFileSize
 	}
 	return nil
+}
+
+// embeddedBackupDataPath returns the local path where embedded BACKUP keeps backups, regardless of use_embedded_backup_restore
+func (b *Backuper) embeddedBackupDataPath(disks []clickhouse.Disk) string {
+	embeddedPath := ""
+	for _, disk := range disks {
+		if disk.IsBackup || disk.Name == b.cfg.ClickHouse.EmbeddedBackupDisk {
+			embeddedPath = disk.Path
+		}
+	}
+	if embeddedPath == "" {
+		embeddedPath = b.DefaultDataPath
+	}
+	return embeddedPath
+}
+
+// setEmbeddedBackupDataPathByTags reports whether the backup is embedded by its metadata tags and resolves
+// EmbeddedBackupDataPath for it, backup created with --env CLICKHOUSE_USE_EMBEDDED_BACKUP_RESTORE=1 is read
+// by its `embedded` tag regardless of the config, https://github.com/Altinity/clickhouse-backup/issues/1671
+func (b *Backuper) setEmbeddedBackupDataPathByTags(tags string, disks []clickhouse.Disk) bool {
+	isEmbedded := strings.Contains(tags, "embedded")
+	if isEmbedded && b.EmbeddedBackupDataPath == "" {
+		b.EmbeddedBackupDataPath = b.embeddedBackupDataPath(disks)
+	}
+	return isEmbedded
 }
 
 func (b *Backuper) getLocalBackupDataPathForTable(backupName string, disk string, dbAndTablePath string) string {
@@ -332,14 +386,10 @@ func (b *Backuper) isDiskTypeObject(diskType string) bool {
 	return diskType == "s3" || diskType == "azure_blob_storage" || diskType == "azure"
 }
 
-// findDiskByName returns the disk with the given name from live system.disks list, nil when absent
+// findDiskByName returns the disk clickhouse-server reports under the given name from live system.disks list, nil
+// when absent. A cache disk and the disk it wraps are one entry of the list, found by either name
 func (b *Backuper) findDiskByName(disks []clickhouse.Disk, diskName string) *clickhouse.Disk {
-	for i := range disks {
-		if disks[i].Name == diskName {
-			return &disks[i]
-		}
-	}
-	return nil
+	return clickhouse.FindDiskByName(disks, diskName)
 }
 
 // isDiskPlain returns true for object storage disks with metadata_type=plain or plain_rewritable:
@@ -368,6 +418,18 @@ func plainDiskTableRelPath(dataPaths []string, disk clickhouse.Disk) string {
 	return ""
 }
 
+// isDiskLocal returns true for a disk whose parts are complete local files, which a hardlink snapshots: a local
+// disk, or an encrypted disk over a local one (an encrypted disk over object storage keeps metadata files only)
+func (b *Backuper) isDiskLocal(disk clickhouse.Disk, disks []clickhouse.Disk) bool {
+	switch disk.Type {
+	case "local":
+		return true
+	case "encrypted":
+		return !b.isDiskTypeEncryptedObject(disk, disks)
+	}
+	return false
+}
+
 func (b *Backuper) isDiskTypeEncryptedObject(disk clickhouse.Disk, disks []clickhouse.Disk) bool {
 	if disk.Type != "encrypted" {
 		return false
@@ -389,7 +451,9 @@ func (b *Backuper) isDiskTypeEncryptedObject(disk clickhouse.Disk, disks []click
 // It guards against silently producing schema-only backups / partial restores (issue #1037) when
 // clickhouse.host is remote or the server data volumes are not mounted into the clickhouse-backup
 // container. Disk paths already have disk_mapping applied by GetDisks.
-func (b *Backuper) checkDisksConsistency(disks []clickhouse.Disk) error {
+// isEmbeddedBackup is true when upload/download/restore read a backup with `embedded` in metadata tags,
+// create relies on use_embedded_backup_restore only, https://github.com/Altinity/clickhouse-backup/issues/1671
+func (b *Backuper) checkDisksConsistency(disks []clickhouse.Disk, isEmbeddedBackup bool) error {
 	var problems []string
 	for _, disk := range disks {
 		if disk.IsBackup || b.shouldSkipByDiskNameOrType(disk) {
@@ -397,6 +461,13 @@ func (b *Backuper) checkDisksConsistency(disks []clickhouse.Disk) error {
 		}
 		// plain/plain_rewritable disks have no local filesystem presence at all
 		if b.isDiskPlain(disk) {
+			continue
+		}
+		// cas disks have no local filesystem presence either, only embedded BACKUP/RESTORE can read and write their parts
+		if disk.IsCAS() {
+			if !b.cfg.ClickHouse.UseEmbeddedBackupRestore && !isEmbeddedBackup {
+				problems = append(problems, fmt.Sprintf("disk %q (type %q, metadata_type %q) has no local files, set clickhouse.use_embedded_backup_restore: true", disk.Name, disk.Type, disk.MetadataType))
+			}
 			continue
 		}
 		// clickhouse-server started with a relative `<path>`: without disk_mapping we can't know the server

@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Altinity/clickhouse-backup/v2/pkg/common"
@@ -42,6 +43,11 @@ type ClickHouse struct {
 	// ShutdownCtx stops the infinite reconnect loop when the process is asked to terminate,
 	// otherwise a SIGTERM can't stop a command waiting for an unreachable ClickHouse
 	ShutdownCtx context.Context
+	// firstFreezeMu and firstFreezeDone serialize the first FREEZE query, see freezeQuery
+	firstFreezeMu   sync.Mutex
+	firstFreezeDone atomic.Bool
+	// dropSizeSettingDenied - a settings profile doesn't allow max_table_size_to_drop in the query, see DropWithoutSizeLimit
+	dropSizeSettingDenied atomic.Bool
 }
 
 // zerologSlogHandler adapts slog.Handler interface to write through zerolog.
@@ -127,9 +133,10 @@ func (ch *ClickHouse) Connect() error {
 		},
 		MaxOpenConns:    ch.Config.MaxConnections,
 		ConnMaxLifetime: 0, // don't change it, it related to SYSTEM SHUTDOWN behavior for properly rebuild RBAC lists on 20.4-22.3
-		MaxIdleConns:    0,
-		DialTimeout:     timeout,
-		ReadTimeout:     timeout,
+		// keep all MaxOpenConns idle, clickhouse-go default 5 closes extra connections on release and re-opens them on next concurrent burst
+		MaxIdleConns: ch.Config.MaxConnections,
+		DialTimeout:  timeout,
+		ReadTimeout:  timeout,
 	}
 
 	if ch.Config.Debug {
@@ -436,6 +443,19 @@ func normalizeDiskMetadataType(metadataType, diskType string) string {
 	return metadataType
 }
 
+// diskAliases - the names of the `system.disks` rows collapsed into a disk without the name the disk is listed
+// under, sorted, nil for a disk which is a single row, see Disk.Aliases
+func diskAliases(diskName string, names []string) []string {
+	var aliases []string
+	for _, name := range names {
+		if name != diskName && name != "" {
+			aliases = append(aliases, name)
+		}
+	}
+	sort.Strings(aliases)
+	return aliases
+}
+
 func (ch *ClickHouse) getDisksFromSystemDisks(ctx context.Context) ([]Disk, error) {
 	select {
 	case <-ctx.Done():
@@ -448,6 +468,7 @@ func (ch *ClickHouse) getDisksFromSystemDisks(ctx context.Context) ([]Disk, erro
 			FreeSpacePresent         uint64 `ch:"is_free_space_present"`
 			StoragePolicyPresent     uint64 `ch:"is_storage_policy_present"`
 			CachePathPresent         uint64 `ch:"is_cache_path_present"`
+			IsEncryptedPresent       uint64 `ch:"is_encrypted_present"`
 		}
 		diskFields := make([]DiskFields, 0)
 		if err := ch.SelectContext(ctx, &diskFields,
@@ -456,7 +477,8 @@ func (ch *ClickHouse) getDisksFromSystemDisks(ctx context.Context) ([]Disk, erro
 				"countIf(name='metadata_type') AS is_metadata_type_present, "+
 				"countIf(name='free_space') AS is_free_space_present, "+
 				"countIf(name='disks') AS is_storage_policy_present, "+
-				"countIf(name='cache_path') AS is_cache_path_present "+
+				"countIf(name='cache_path') AS is_cache_path_present, "+
+				"countIf(name='is_encrypted') AS is_encrypted_present "+
 				"FROM system.columns WHERE database='system' AND table IN ('disks','storage_policies') ",
 		); err != nil {
 			return nil, errors.Wrap(err, "getDisksFromSystemDisks: query disk fields")
@@ -465,18 +487,22 @@ func (ch *ClickHouse) getDisksFromSystemDisks(ctx context.Context) ([]Disk, erro
 		// diskNameSQL: prefer the underlying (non-cache) disk name when cache
 		// disks are present. Cache disks share the same metadata_path as the
 		// disk they wrap, so GROUP BY d.path collapses them into one row.
-		// system.parts always reports the underlying disk name, not the cache
-		// wrapper, so picking the cache name here causes fetchHashOfAllFiles
-		// to fail with "part not found after FREEZE".
+		// The underlying name is the one stored in the backup metadata and in
+		// the remote paths, it must not depend on the server version.
+		// system.parts and system.storage_policies report the pair under the
+		// underlying name (25.8) or under the cache name (26.8), so the names
+		// of the cache wrappers are kept in Disk.Aliases, see diskAliasesSQL.
 		// We use the cache_path column (non-empty for cache disks) to detect
 		// cache wrappers, since both cache and underlying disks may report
 		// type='ObjectStorage' in modern ClickHouse versions.
 		diskNameSQL := "any(d.name)"
+		diskAliasesSQL := "groupUniqArray(d.name)"
 		if len(diskFields) > 0 && diskFields[0].DiskTypePresent > 0 {
 			diskTypeSQL = "any(d.type)"
 		}
 		if len(diskFields) > 0 && diskFields[0].CachePathPresent > 0 {
 			diskNameSQL = "argMin(d.name, d.cache_path != '')"
+			diskAliasesSQL = "groupUniqArrayIf(d.name, d.cache_path != '')"
 		}
 		if len(diskFields) > 0 && diskFields[0].ObjectStorageTypePresent > 0 {
 			diskTypeSQL = "any(lower(if(d.type='ObjectStorage',d.object_storage_type,d.type)))"
@@ -485,6 +511,11 @@ func (ch *ClickHouse) getDisksFromSystemDisks(ctx context.Context) ([]Disk, erro
 		diskMetadataTypeSQL := "''"
 		if len(diskFields) > 0 && diskFields[0].MetadataTypePresent > 0 {
 			diskMetadataTypeSQL = "any(lower(d.metadata_type))"
+		}
+		// 22.9+ reports the underlying disk type for encrypted disks, older versions report type='encrypted'
+		diskIsEncryptedSQL := "toUInt8(0)"
+		if len(diskFields) > 0 && diskFields[0].IsEncryptedPresent > 0 {
+			diskIsEncryptedSQL = "max(d.is_encrypted)"
 		}
 		// a plain/plain_rewritable disk reports a bucket key prefix instead of a local path and the prefix is
 		// empty for a disk in the bucket root, `d.path` is not an identity for such disks, group them by name
@@ -507,15 +538,16 @@ func (ch *ClickHouse) getDisksFromSystemDisks(ctx context.Context) ([]Disk, erro
 		}
 		var result []Disk
 		query := fmt.Sprintf(
-			"SELECT d.path AS path, %s AS name, %s AS type, %s AS metadata_type, %s AS free_space, %s AS total_space, %s AS storage_policies "+
+			"SELECT d.path AS path, %s AS name, %s AS aliases, %s AS type, %s AS metadata_type, %s AS free_space, %s AS total_space, %s AS storage_policies, %s AS is_encrypted "+
 				"FROM system.disks AS d %s GROUP BY %s",
-			diskNameSQL, diskTypeSQL, diskMetadataTypeSQL, diskFreeSpaceSQL, diskTotalSpaceSQL, storagePoliciesSQL, joinStoragePoliciesSQL, groupBySQL,
+			diskNameSQL, diskAliasesSQL, diskTypeSQL, diskMetadataTypeSQL, diskFreeSpaceSQL, diskTotalSpaceSQL, storagePoliciesSQL, diskIsEncryptedSQL, joinStoragePoliciesSQL, groupBySQL,
 		)
 		if err := ch.SelectContext(ctx, &result, query); err != nil {
 			return nil, errors.Wrap(err, "getDisksFromSystemDisks: select disks")
 		}
 		for i := range result {
 			result[i].MetadataType = normalizeDiskMetadataType(result[i].MetadataType, result[i].Type)
+			result[i].Aliases = diskAliases(result[i].Name, result[i].Aliases)
 		}
 		return result, nil
 	}
@@ -998,7 +1030,7 @@ func (ch *ClickHouse) FreezeTableByParts(ctx context.Context, table *Table, name
 				withNameQuery,
 			)
 		}
-		if err := ch.QueryContext(ctx, query); err != nil {
+		if err := ch.freezeQuery(ctx, query); err != nil {
 			if (strings.Contains(err.Error(), "code: 60") || strings.Contains(err.Error(), "code: 81")) && ch.Config.IgnoreNotExistsErrorDuringFreeze {
 				log.Warn().Msgf("can't freeze partition: %v", err)
 			} else {
@@ -1009,6 +1041,53 @@ func (ch *ClickHouse) FreezeTableByParts(ctx context.Context, table *Table, name
 	return nil
 }
 
+// IsIgnorableNotExistsError reports whether err says the table or its database is gone (codes 60 UNKNOWN_TABLE,
+// 81 UNKNOWN_DATABASE, 218 TABLE_IS_DROPPED) and `ignore_not_exists_error_during_freeze` tells to skip such a
+// table, dropped concurrently with the backup, instead of failing
+func (ch *ClickHouse) IsIgnorableNotExistsError(err error) bool {
+	if err == nil || !ch.Config.IgnoreNotExistsErrorDuringFreeze {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "code: 60") || strings.Contains(msg, "code: 81") || strings.Contains(msg, "code: 218")
+}
+
+// SyncReplicatedTable runs SYSTEM SYNC REPLICA for a Replicated table when `sync_replicated_tables` asks for it,
+// so the snapshot taken right after it holds the parts the replica fetched so far. Best effort: a failed sync
+// only produces a warning
+func (ch *ClickHouse) SyncReplicatedTable(ctx context.Context, table *Table) {
+	if !strings.HasPrefix(table.Engine, "Replicated") || !ch.Config.SyncReplicatedTables {
+		return
+	}
+	query := fmt.Sprintf("SYSTEM SYNC REPLICA `%s`.`%s`;", table.Database, table.Name)
+	if err := ch.QueryContext(ctx, query); err != nil {
+		log.Warn().Msgf("can't sync replica: %v", err)
+	} else {
+		log.Debug().Str("table", fmt.Sprintf("%s.%s", table.Database, table.Name)).Msg("replica synced")
+	}
+}
+
+// freezeQuery runs one ALTER TABLE ... FREEZE query, the first successful one runs alone. Every FREEZE increments the counter
+// in `<path>/shadow/increment.txt` (CounterInFile in ClickHouse), on a fresh clickhouse-server the file doesn't exist and
+// concurrent first FREEZE queries race on creating it: the loser reads the file created but not written yet and fails with
+// code 32 "File .../shadow/increment.txt is empty", https://github.com/Altinity/clickhouse-backup/issues/1651
+// A failed first FREEZE (e.g. a table dropped concurrently) lets the next one go first.
+func (ch *ClickHouse) freezeQuery(ctx context.Context, query string) error {
+	if !ch.firstFreezeDone.Load() {
+		ch.firstFreezeMu.Lock()
+		if !ch.firstFreezeDone.Load() {
+			defer ch.firstFreezeMu.Unlock()
+			err := ch.QueryContext(ctx, query)
+			if err == nil {
+				ch.firstFreezeDone.Store(true)
+			}
+			return err
+		}
+		ch.firstFreezeMu.Unlock()
+	}
+	return ch.QueryContext(ctx, query)
+}
+
 // FreezeTable - freeze all partitions for table
 // This way available for ClickHouse since v19.1
 func (ch *ClickHouse) FreezeTable(ctx context.Context, table *Table, name string) error {
@@ -1016,14 +1095,7 @@ func (ch *ClickHouse) FreezeTable(ctx context.Context, table *Table, name string
 	if err != nil {
 		return errors.Wrap(err, "FreezeTable: get version")
 	}
-	if strings.HasPrefix(table.Engine, "Replicated") && ch.Config.SyncReplicatedTables {
-		query := fmt.Sprintf("SYSTEM SYNC REPLICA `%s`.`%s`;", table.Database, table.Name)
-		if err := ch.QueryContext(ctx, query); err != nil {
-			log.Warn().Msgf("can't sync replica: %v", err)
-		} else {
-			log.Debug().Str("table", fmt.Sprintf("%s.%s", table.Database, table.Name)).Msg("replica synced")
-		}
-	}
+	ch.SyncReplicatedTable(ctx, table)
 	if version < 19001005 || ch.Config.FreezeByPart {
 		return ch.FreezeTableByParts(ctx, table, name)
 	}
@@ -1032,8 +1104,8 @@ func (ch *ClickHouse) FreezeTable(ctx context.Context, table *Table, name string
 		withNameQuery = fmt.Sprintf("WITH NAME '%s'", name)
 	}
 	query := fmt.Sprintf("ALTER TABLE `%s`.`%s` FREEZE %s;", table.Database, table.Name, withNameQuery)
-	if err := ch.QueryContext(ctx, query); err != nil {
-		if (strings.Contains(err.Error(), "code: 60") || strings.Contains(err.Error(), "code: 81") || strings.Contains(err.Error(), "code: 218")) && ch.Config.IgnoreNotExistsErrorDuringFreeze {
+	if err := ch.freezeQuery(ctx, query); err != nil {
+		if ch.IsIgnorableNotExistsError(err) {
 			log.Warn().Msgf("can't freeze table: %v", err)
 			return nil
 		}
@@ -1208,16 +1280,8 @@ func (ch *ClickHouse) addOnClusterToCreateDatabase(cluster string, query string)
 	return query
 }
 
-// DropOrDetachTable - drop ClickHouse table
-func (ch *ClickHouse) DropOrDetachTable(table Table, query, onCluster string, ignoreDependencies bool, version int, defaultDataPath string, useDetach bool, databaseEngine string) error {
-	var isAtomicOrReplicated bool
-	var err error
-	if databaseEngine == "" {
-		if databaseEngine, err = ch.GetDatabaseEngine(table.Database); err != nil {
-			return errors.Wrap(err, "DropOrDetachTable: get database engine")
-		}
-	}
-	isAtomicOrReplicated = strings.HasPrefix(databaseEngine, "Atomic") || strings.HasPrefix(databaseEngine, "Replicated")
+func dropOrDetachQuery(table Table, query, onCluster string, ignoreDependencies bool, version int, useDetach bool, databaseEngine string, liftSizeLimit bool) string {
+	isAtomicOrReplicated := strings.HasPrefix(databaseEngine, "Atomic") || strings.HasPrefix(databaseEngine, "Replicated")
 	kind := "TABLE"
 	if strings.HasPrefix(query, "CREATE DICTIONARY") {
 		kind = "DICTIONARY"
@@ -1240,20 +1304,68 @@ func (ch *ClickHouse) DropOrDetachTable(table Table, query, onCluster string, ig
 	if isAtomicOrReplicated {
 		dropQuery += " NO DELAY"
 	}
+	var settings []string
 	if ignoreDependencies && version >= 21012000 {
 		// check_table_dependencies was introduced in 21.12; older servers reject
 		// it with "Unknown setting" (see restoreEmptyDatabase for the same gate).
-		dropQuery += " SETTINGS check_table_dependencies=0"
+		settings = append(settings, "check_table_dependencies=0")
 	}
-	if defaultDataPath != "" && !useDetach {
-		var f *os.File
-		var createErr error
-		if f, createErr = os.Create(path.Join(defaultDataPath, "/flags/force_drop_table")); createErr != nil {
-			return errors.WithStack(createErr)
+	if liftSizeLimit {
+		settings = append(settings, "max_table_size_to_drop=0")
+	}
+	if len(settings) > 0 {
+		dropQuery += " SETTINGS " + strings.Join(settings, ", ")
+	}
+	return dropQuery
+}
+
+// settingConstraintViolation - ClickHouse error code SETTING_CONSTRAINT_VIOLATION
+const settingConstraintViolation = 452
+
+// DropWithoutSizeLimit - run the DROP query from buildQuery without the max_table_size_to_drop limit.
+// The force_drop_table flag file lifts the limit only on this host, and ClickHouse removes it after the first table,
+// while DROP ... ON CLUSTER runs on every host and DROP DATABASE drops every table, so since 23.12 the query lifts the limit too,
+// unless a settings profile doesn't allow to change max_table_size_to_drop. The flag file is still created, ClickHouse without
+// https://github.com/ClickHouse/ClickHouse/pull/88812 doesn't pass the query setting to the inner table of a materialized view,
+// https://github.com/Altinity/clickhouse-backup/issues/1689
+func (ch *ClickHouse) DropWithoutSizeLimit(ctx context.Context, version int, defaultDataPath string, buildQuery func(liftSizeLimit bool) string) error {
+	if defaultDataPath != "" {
+		f, err := os.Create(path.Join(defaultDataPath, "/flags/force_drop_table"))
+		if err != nil {
+			return errors.Wrap(err, "create force_drop_table flag")
 		}
 		_ = f.Close()
 	}
-	if err = ch.Query(dropQuery); err != nil {
+	// max_table_size_to_drop is a query setting since 23.12
+	if version >= 23012000 && !ch.dropSizeSettingDenied.Load() {
+		err := ch.QueryContext(ctx, buildQuery(true))
+		var exception *clickhouse.Exception
+		if !errors.As(err, &exception) || exception.Code != settingConstraintViolation || !strings.Contains(exception.Message, "max_table_size_to_drop") {
+			return err
+		}
+		ch.dropSizeSettingDenied.Store(true)
+		log.Warn().Msgf("can't lift max_table_size_to_drop in the query, will use only flags/force_drop_table: %v", err)
+	}
+	return ch.QueryContext(ctx, buildQuery(false))
+}
+
+// DropOrDetachTable - drop ClickHouse table
+func (ch *ClickHouse) DropOrDetachTable(table Table, query, onCluster string, ignoreDependencies bool, version int, defaultDataPath string, useDetach bool, databaseEngine string) error {
+	var err error
+	if databaseEngine == "" {
+		if databaseEngine, err = ch.GetDatabaseEngine(table.Database); err != nil {
+			return errors.Wrap(err, "DropOrDetachTable: get database engine")
+		}
+	}
+	buildQuery := func(liftSizeLimit bool) string {
+		return dropOrDetachQuery(table, query, onCluster, ignoreDependencies, version, useDetach, databaseEngine, liftSizeLimit)
+	}
+	if useDetach {
+		err = ch.Query(buildQuery(false))
+	} else {
+		err = ch.DropWithoutSizeLimit(context.Background(), version, defaultDataPath, buildQuery)
+	}
+	if err != nil {
 		return errors.Wrap(err, "DropOrDetachTable: execute drop query")
 	}
 	return nil
@@ -1263,6 +1375,16 @@ var createViewRefreshRe = regexp.MustCompile(`(?im)^(CREATE[\s\w]+VIEW[^(]+)(\s+
 var createViewToClauseRe = regexp.MustCompile(`(?im)^(CREATE[\s\w]+VIEW[^(]+)(\s+TO\s+.+)`)
 var createViewAsWithRe = regexp.MustCompile(`(?im)^(CREATE[\s\w]+VIEW[^(]+)(\s+AS\s+WITH\s+.+)`)
 var createViewRe = regexp.MustCompile(`(?im)^(CREATE[\s\w]+VIEW[^(]+)(\s+AS\s+SELECT.+)`)
+
+// ClickHouse parses ON CLUSTER before the security clauses of a plain view.
+const viewIdentifier = "(?:[a-z_][a-z0-9_]*|`(?:[^`\\\\]|\\\\.|\x60\x60)*`|\"(?:[^\"\\\\]|\\\\.|\"\")*\")"
+
+var plainViewSecurityRe = regexp.MustCompile(
+	`(?i)^((?:CREATE(?:\s+OR\s+REPLACE)?|ATTACH)\s+VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?` +
+		viewIdentifier + `(?:\s*\.\s*` + viewIdentifier + `)?(?:\s+UUID\s+'[^']+')?)` +
+		`(\s+(?:DEFINER|SQL\s+SECURITY)\b)`,
+)
+
 var attachViewRefreshRe = regexp.MustCompile(`(?im)^(ATTACH[\s\w]+VIEW[^(]+)(\s+REFRESH\s+.+)`)
 var attachViewToClauseRe = regexp.MustCompile(`(?im)^(ATTACH[\s\w]+VIEW[^(]+)(\s+TO\s+.+)`)
 var attachViewAsWithRe = regexp.MustCompile(`(?im)^(ATTACH[\s\w]+VIEW[^(]+)(\s+AS\s+WITH\s+.+)`)
@@ -1367,6 +1489,13 @@ func (ch *ClickHouse) CreateTable(table Table, query string, dropTable, ignoreDe
 			"allow_experimental_kafka_offsets_storage_in_keeper": 1,
 		}))
 	}
+	// full-definition ATTACH MATERIALIZED VIEW validates SELECT like CREATE since ClickHouse#133025 (26.3.72.8+),
+	// source tables may be not restored (--tables filter), setting available since 24.9
+	if version >= 24009000 && strings.HasPrefix(query, "ATTACH MATERIALIZED VIEW") {
+		ctx = clickhouse.Context(ctx, clickhouse.WithSettings(clickhouse.Settings{
+			"allow_materialized_view_with_bad_select": 1,
+		}))
+	}
 	if err := ch.QueryContext(ctx, query); err != nil {
 		return errors.Wrap(err, "CreateTable: execute create query")
 	}
@@ -1421,7 +1550,7 @@ func (ch *ClickHouse) CreateTableAsAttach(query string) error {
 
 func (ch *ClickHouse) enrichQueryWithOnCluster(query string, onCluster string, version int, databaseEngine string) string {
 	if version > 19000000 && !strings.HasPrefix(databaseEngine, "Replicated") && onCluster != "" && !onClusterRe.MatchString(query) {
-		tryMatchReList := []*regexp.Regexp{attachViewRefreshRe, attachViewToClauseRe, viewStorageRe, attachViewAsWithRe, attachViewRe, createViewRefreshRe, createViewToClauseRe, createViewAsWithRe, createViewRe, viewColumnsRe, createObjRe}
+		tryMatchReList := []*regexp.Regexp{plainViewSecurityRe, attachViewRefreshRe, attachViewToClauseRe, viewStorageRe, attachViewAsWithRe, attachViewRe, createViewRefreshRe, createViewToClauseRe, createViewAsWithRe, createViewRe, viewColumnsRe, createObjRe}
 		for _, tryMatchRe := range tryMatchReList {
 			if tryMatchRe.MatchString(query) {
 				query = tryMatchRe.ReplaceAllString(query, "$1 ON CLUSTER '"+onCluster+"' $2")
@@ -1612,14 +1741,11 @@ func (ch *ClickHouse) GetUserDefinedFunctions(ctx context.Context) ([]Function, 
 	return allFunctions, nil
 }
 
-func (ch *ClickHouse) CreateUserDefinedFunction(name string, query string, cluster string) error {
-	dropQuery := fmt.Sprintf("DROP FUNCTION IF EXISTS `%s`", name)
+// CreateUserDefinedFunction runs `CREATE OR REPLACE FUNCTION` or `CREATE FUNCTION IF NOT EXISTS` query without DROP before,
+// DROP makes function unavailable between DROP and CREATE, https://github.com/Altinity/clickhouse-backup/issues/1636
+func (ch *ClickHouse) CreateUserDefinedFunction(query string, cluster string) error {
 	if cluster != "" {
-		dropQuery += fmt.Sprintf(" ON CLUSTER '%s'", cluster)
 		query = strings.Replace(query, " AS ", fmt.Sprintf(" ON CLUSTER '%s' AS ", cluster), 1)
-	}
-	if err := ch.Query(dropQuery); err != nil {
-		return errors.Wrap(err, "CreateUserDefinedFunction: drop existing")
 	}
 	if err := ch.Query(query); err != nil {
 		return errors.Wrap(err, "CreateUserDefinedFunction: create function")
@@ -1630,7 +1756,14 @@ func (ch *ClickHouse) CreateUserDefinedFunction(name string, query string, clust
 func (ch *ClickHouse) CalculateMaxFileSize(ctx context.Context, cfg *config.Config) (int64, error) {
 	var rows int64
 	maxSizeQuery := "SELECT max(toInt64(bytes_on_disk * 1.02)) AS max_file_size FROM system.parts WHERE active"
+	var isDiskNamePresent uint64
 	if !cfg.General.UploadByPart {
+		// system.parts.disk_name appeared together with multiple disks in 19.15, older versions have one disk only
+		if err := ch.SelectSingleRow(ctx, &isDiskNamePresent, "SELECT count() FROM system.columns WHERE database='system' AND table='parts' AND name='disk_name' SETTINGS empty_result_for_aggregation_by_empty_set=0"); err != nil {
+			return 0, errors.Wrap(err, "can't check system.parts.disk_name")
+		}
+	}
+	if !cfg.General.UploadByPart && isDiskNamePresent > 0 {
 		maxSizeQuery = "SELECT toInt64(max(data_by_disk) * 1.02) AS max_file_size FROM (SELECT disk_name, max(toInt64(bytes_on_disk)) data_by_disk FROM system.parts WHERE active GROUP BY disk_name)"
 	}
 	maxSizeQuery += " SETTINGS empty_result_for_aggregation_by_empty_set=0"

@@ -283,6 +283,25 @@ cat <<EOT > /etc/clickhouse-server/config.d/storage_configuration_encrypted_s3.x
               </s3_only_encrypted>
           </volumes>
       </s3_only_encrypted>
+      <!-- local, object and encrypted disks in one policy, parts moved between disks of different types, https://github.com/Altinity/clickhouse-backup/issues/1663
+           lives here because replaceStorageDiskNameForReBalance renames disk_s3 in this file -->
+      <mixed_disk_types>
+        <volumes>
+          <hot_volume>
+            <disk>default</disk>
+          </hot_volume>
+          <cold_volume>
+            <disk>hdd1</disk>
+          </cold_volume>
+          <s3_volume>
+            <disk>disk_s3</disk>
+          </s3_volume>
+          <encrypted_volume>
+            <disk>hdd3_encrypted</disk>
+          </encrypted_volume>
+        </volumes>
+        <move_factor>0</move_factor>
+      </mixed_disk_types>
     </policies>
   </storage_configuration>
 </yandex>
@@ -489,10 +508,55 @@ cat <<EOT > /etc/clickhouse-server/config.d/storage_configuration_s3_plain_rewri
           </s3_plain_rewritable_only>
         </volumes>
       </s3_plain_rewritable_only>
+      <!-- hot local volume and cold plain_rewritable volume, FREEZE is rejected for such tables -->
+      <s3_plain_rewritable_hybrid>
+        <volumes>
+          <hot>
+            <disk>default</disk>
+          </hot>
+          <cold>
+            <disk>disk_s3_plain_rewritable</disk>
+          </cold>
+        </volumes>
+      </s3_plain_rewritable_hybrid>
     </policies>
   </storage_configuration>
 </clickhouse>
 EOT
+
+# cache disk over the plain_rewritable disk, system.parts reports the parts behind it under the wrapped disk name
+# (25.8) or under the cache disk name (26.8), MOVE to a plain_rewritable volume requires 25.4+
+if [[ "${CLICKHOUSE_VERSION}" == "head" || "${CLICKHOUSE_VERSION}" =~ ^25\.([4-9]|1[0-9]) || "${CLICKHOUSE_VERSION}" =~ ^2[6-9]\.[0-9]+ || "${CLICKHOUSE_VERSION}" =~ ^[3-9] ]]; then
+
+cat <<EOT > /etc/clickhouse-server/config.d/storage_configuration_s3_plain_rewritable_cache.xml
+<?xml version="1.0"?>
+<clickhouse>
+  <storage_configuration>
+    <disks>
+      <disk_s3_plain_rewritable_cache>
+        <type>cache</type>
+        <disk>disk_s3_plain_rewritable</disk>
+        <path>/var/lib/clickhouse/filesystem_caches/disk_s3_plain_rewritable_cache/</path>
+        <max_size>1Gi</max_size>
+      </disk_s3_plain_rewritable_cache>
+    </disks>
+    <policies>
+      <s3_plain_rewritable_cache_hybrid>
+        <volumes>
+          <hot>
+            <disk>default</disk>
+          </hot>
+          <cold>
+            <disk>disk_s3_plain_rewritable_cache</disk>
+          </cold>
+        </volumes>
+      </s3_plain_rewritable_cache_hybrid>
+    </policies>
+  </storage_configuration>
+</clickhouse>
+EOT
+
+fi
 
 # azure plain / plain_rewritable disks in SEPARATE azurite containers,
 # common_key_prefix for azure defaults to empty, so __meta lands in the container root
@@ -1023,3 +1087,11 @@ fi
 # {version} macro for path/object_disk_path isolation is bind-mounted as
 # config.d/macros_version.xml by containers.go writeMacrosVersionXML, because
 # this script runs only in advanced mode while old versions need it too
+
+# since 26.10 clickhouse-server refuses to start when a disk definition contains elements which nothing reads (code 137)
+if [[ "$CLICKHOUSE_VERSION" == "head" || "${CLICKHOUSE_VERSION}" =~ ^26\.1[0-9] || "${CLICKHOUSE_VERSION}" =~ ^2[7-9]\.[0-9]+ || "${CLICKHOUSE_VERSION}" =~ ^[3-9] ]]; then
+  # bind-mounted macros_version.xml can't be renamed by sed -i, so edit only the files which contain these elements
+  for f in $(grep -l -E '<(cache_enabled|send_metadata)>' /etc/clickhouse-server/config.d/*.xml); do
+    sed -i -e '/<cache_enabled>/d' -e '/<send_metadata>/d' "$f"
+  done
+fi

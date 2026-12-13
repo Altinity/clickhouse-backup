@@ -1797,6 +1797,9 @@ class Cluster(object):
         # It does not auto-start clickhouse-backup so tests can start/stop/kill it
         # explicitly via BackupNode.start_server/stop_server/kill_server.
         # If the FIPS binary is missing on the host we silently skip the container. FIPS scenarios then ``skip()``.
+        # Not requested in ``nodes`` (non-FIPS suite run) -> skip it, its startup apt-get install is slow and flaky.
+        if "clickhouse_backup_fips" not in self.nodes:
+            return
         backup_fips_binary = os.path.normpath(
             os.path.join(tests_dir, "../../../clickhouse-backup/clickhouse-backup-race-fips")
         )

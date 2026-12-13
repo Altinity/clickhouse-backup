@@ -18,6 +18,7 @@ import (
 	libSFTP "github.com/pkg/sftp"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 // SFTP Implement RemoteStorage
@@ -65,6 +66,18 @@ func (sftp *SFTP) Connect(_ context.Context) error {
 		User:            sftp.Config.Username,
 		Auth:            authMethods,
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+	}
+	if sftp.Config.KnownHosts != "" {
+		hostKeyCallback, err := knownhosts.New(sftp.Config.KnownHosts)
+		if err != nil {
+			return errors.Wrap(err, "SFTP Connect knownhosts.New")
+		}
+		hostKeyAlgorithms, err := knownHostsAlgorithms(sftp.Config.KnownHosts)
+		if err != nil {
+			return errors.Wrap(err, "SFTP Connect read known_hosts")
+		}
+		sftpConfig.HostKeyCallback = hostKeyCallback
+		sftpConfig.HostKeyAlgorithms = hostKeyAlgorithms
 	}
 	addr := fmt.Sprintf("%s:%d", sftp.Config.Address, sftp.Config.Port)
 	sftp.Debug("[SFTP_DEBUG] try connect to tcp://%s", addr)
@@ -190,15 +203,11 @@ func (sftp *SFTP) WalkAbsolute(ctx context.Context, prefix string, recursive boo
 		walker := sftp.sftpClient.Walk(prefix)
 		for walker.Step() {
 			if err := walker.Err(); err != nil {
-				// A non-existent directory is an expected condition during
-				// CAS cold-list (the blob/<shard>/ directories don't exist
-				// until the first upload). Return empty, not an error — the
-				// same semantics that S3/GCS/AzBlob provide for missing
-				// prefixes.
-				if os.IsNotExist(err) {
+				// absent prefix is an empty listing like on object storages, https://github.com/Altinity/clickhouse-backup/issues/1706
+				if walker.Path() == prefix && errors.Is(err, os.ErrNotExist) {
 					return nil
 				}
-				return errors.WithMessage(err, "SFTP WalkAbsolute walker.Err")
+				return errors.Wrap(err, "SFTP WalkAbsolute walker.Err")
 			}
 			entry := walker.Stat()
 			if entry == nil {
@@ -222,11 +231,11 @@ func (sftp *SFTP) WalkAbsolute(ctx context.Context, prefix string, recursive boo
 		entries, err := sftp.sftpClient.ReadDir(prefix)
 		if err != nil {
 			sftp.Debug("[SFTP_DEBUG] Walk::NonRecursive::ReadDir %s return error %v", prefix, err)
-			// Non-existent directory → return empty, same as object-store semantics.
-			if os.IsNotExist(err) {
+			// absent prefix is an empty listing like on object storages, https://github.com/Altinity/clickhouse-backup/issues/1706
+			if errors.Is(err, os.ErrNotExist) {
 				return nil
 			}
-			return errors.WithMessage(err, "SFTP WalkAbsolute ReadDir")
+			return errors.Wrap(err, "SFTP WalkAbsolute ReadDir")
 		}
 		for _, entry := range entries {
 			err := process(ctx, &sftpFile{
@@ -355,7 +364,7 @@ func isSFTPAlreadyExists(err error) bool {
 // uses the `copy-data` SFTP protocol extension (OpenSSH 9.0+) for server-side copy,
 // falls back to `hardlink@openssh.com` (OpenSSH 5.7+, backup files are immutable so a hardlink is equivalent to a copy),
 // streams through the client as the last resort
-func (sftp *SFTP) CopyObject(ctx context.Context, srcSize int64, srcBucket, srcKey, dstKey string) (int64, error) {
+func (sftp *SFTP) CopyObject(ctx context.Context, srcSize int64, srcBucket, srcKey, dstKey string, _ SSECustomer) (int64, error) {
 	// non-empty srcBucket means the source lives in a bucket-based storage (object disk),
 	// copy inside the SFTP server is impossible, fail fast so callers fall back to streaming
 	if srcBucket != "" {
@@ -692,4 +701,41 @@ func (file *sftpFile) LastModified() time.Time {
 
 func (file *sftpFile) Name() string {
 	return file.name
+}
+
+// knownHostsAlgorithms returns the host key algorithms for the key types in a
+// known_hosts file, so the server offers a key the file can verify instead of
+// failing with "key mismatch" on a different key type.
+func knownHostsAlgorithms(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	algorithms := make([]string, 0)
+	add := func(algorithm string) {
+		if !seen[algorithm] {
+			seen[algorithm] = true
+			algorithms = append(algorithms, algorithm)
+		}
+	}
+	for len(data) > 0 {
+		var key ssh.PublicKey
+		_, _, key, _, data, err = ssh.ParseKnownHosts(data)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if key.Type() == ssh.KeyAlgoRSA {
+			add(ssh.KeyAlgoRSASHA512)
+			add(ssh.KeyAlgoRSASHA256)
+		}
+		add(key.Type())
+	}
+	if len(algorithms) == 0 {
+		return nil, errors.Errorf("no host keys in %s", path)
+	}
+	return algorithms, nil
 }
