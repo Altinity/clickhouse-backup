@@ -1207,21 +1207,39 @@ func (b *Backuper) cleanPartialRequiredBackup(ctx context.Context, disks []click
 		if localBackup.BackupName == currentBackupName || localBackup.DataSize+localBackup.CompressedSize+localBackup.MetadataSize+localBackup.RBACSize != 0 {
 			continue
 		}
-		lockPath := backupDirLockPath(b.DefaultDataPath, localBackup.BackupName)
-		lockFile, lockErr := tryLockBackupDirExclusive(b.DefaultDataPath, localBackup.BackupName)
-		if lockErr != nil {
-			return errors.Wrapf(lockErr, "CleanPartialRequiredBackups %s -> tryLockBackupDirExclusive", localBackup.BackupName)
+		if err = b.removePartialBackupIfUnlocked(ctx, localBackup, localBackups, disks); err != nil {
+			return err
 		}
-		if lockFile == nil {
-			log.Info().Msgf("CleanPartialRequiredBackups %s skipped, another process still works with it", localBackup.BackupName)
-			continue
-		}
-		err = b.removeBackupLocal(ctx, localBackup, localBackups, disks)
-		closeBackupDirLock(lockFile, lockPath)
-		if err != nil {
-			return errors.Wrapf(err, "CleanPartialRequiredBackups %s -> removeBackupLocal cleaning error", localBackup.BackupName)
-		}
-		log.Info().Msgf("CleanPartialRequiredBackups %s deleted", localBackup.BackupName)
 	}
+	return nil
+}
+
+// removePartialBackupIfUnlocked removes a local backup listed without metadata.json unless another process holds its lock
+func (b *Backuper) removePartialBackupIfUnlocked(ctx context.Context, localBackup LocalBackup, localBackups []LocalBackup, disks []clickhouse.Disk) error {
+	lockPath := backupDirLockPath(b.DefaultDataPath, localBackup.BackupName)
+	lockFile, lockErr := tryLockBackupDirExclusive(b.DefaultDataPath, localBackup.BackupName)
+	if lockErr != nil {
+		return errors.Wrapf(lockErr, "CleanPartialRequiredBackups %s -> tryLockBackupDirExclusive", localBackup.BackupName)
+	}
+	if lockFile == nil {
+		log.Info().Msgf("CleanPartialRequiredBackups %s skipped, another process still works with it", localBackup.BackupName)
+		return nil
+	}
+	defer closeBackupDirLock(lockFile, lockPath)
+	// the writer could save metadata.json and release its lock after GetLocalBackups listed the backup
+	for _, disk := range disks {
+		backupPath := path.Join(disk.Path, "backup", localBackup.BackupName)
+		if disk.IsBackup || disk.Name == b.cfg.ClickHouse.EmbeddedBackupDisk {
+			backupPath = path.Join(disk.Path, localBackup.BackupName)
+		}
+		if _, err := os.Stat(path.Join(backupPath, "metadata.json")); err == nil {
+			log.Info().Msgf("CleanPartialRequiredBackups %s skipped, metadata.json was written by another process", localBackup.BackupName)
+			return nil
+		}
+	}
+	if err := b.removeBackupLocal(ctx, localBackup, localBackups, disks); err != nil {
+		return errors.Wrapf(err, "CleanPartialRequiredBackups %s -> removeBackupLocal cleaning error", localBackup.BackupName)
+	}
+	log.Info().Msgf("CleanPartialRequiredBackups %s deleted", localBackup.BackupName)
 	return nil
 }

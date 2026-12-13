@@ -104,6 +104,19 @@ func TestCleanPartialRequiredBackup(t *testing.T) {
 		require.NoError(t, f.b.cleanPartialRequiredBackup(ctx, f.disks, "incA"))
 		require.False(t, f.exists("full"))
 	})
+
+	t.Run("backup listed without metadata.json and completed before the lock is kept", func(t *testing.T) {
+		f := newPartialCleanFixture(t)
+		f.createPartialDir(t, "incA")
+		localBackups, _, err := f.b.GetLocalBackups(ctx, f.disks)
+		require.NoError(t, err)
+		require.Len(t, localBackups, 1)
+		// another download writes metadata.json and releases its lock between GetLocalBackups and tryLockBackupDirExclusive
+		f.createLocalBackup(t, metadata.BackupMetadata{BackupName: "incA", RequiredBackup: "full", DataSize: 1024})
+
+		require.NoError(t, f.b.removePartialBackupIfUnlocked(ctx, localBackups[0], localBackups, f.disks))
+		require.True(t, f.exists("incA"))
+	})
 }
 
 func TestLockBackupDir(t *testing.T) {
