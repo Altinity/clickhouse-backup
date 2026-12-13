@@ -52,9 +52,9 @@ func TestColdList_IgnoresUnrelatedKeys(t *testing.T) {
 	h := cas.Hash128{Low: 1, High: 2}
 	putBlob(t, f, cp, h)
 	// unrelated debris in the same shard prefix:
-	_ = f.PutFile(ctx, cp+"blob/00/short", io.NopCloser(strings.NewReader("x")), 1)                              // wrong length
-	_ = f.PutFile(ctx, cp+"blob/00/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", io.NopCloser(strings.NewReader("x")), 1)     // not hex
-	_ = f.PutFile(ctx, cp+"blob/00/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", io.NopCloser(strings.NewReader("x")), 1)     // not hex, 30 chars
+	_ = f.PutFile(ctx, cp+"blob/00/short", io.NopCloser(strings.NewReader("x")), 1)                          // wrong length
+	_ = f.PutFile(ctx, cp+"blob/00/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", io.NopCloser(strings.NewReader("x")), 1) // not hex
+	_ = f.PutFile(ctx, cp+"blob/00/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", io.NopCloser(strings.NewReader("x")), 1) // not hex, 30 chars
 	// unrelated outside blob/:
 	_ = f.PutFile(ctx, cp+"metadata/x", io.NopCloser(strings.NewReader("x")), 1)
 	set, err := cas.ColdList(ctx, f, cp, 16)

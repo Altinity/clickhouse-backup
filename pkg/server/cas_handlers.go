@@ -580,4 +580,3 @@ func (api *APIServer) httpCASStatusHandler(w http.ResponseWriter, r *http.Reques
 
 	api.sendJSONEachRow(w, http.StatusOK, report)
 }
-

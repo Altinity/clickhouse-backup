@@ -41,20 +41,20 @@ type PruneOptions struct {
 // PruneReport summarizes what a Prune run did. Returned even on error so
 // callers can log partial progress.
 type PruneReport struct {
-	DryRun                bool              `json:"dry_run"`
-	LiveBackups           int               `json:"live_backups"`
-	BlobsTotal            uint64            `json:"blobs_total"`
-	OrphanBlobsConsidered uint64            `json:"orphan_blobs_considered"`
-	OrphansHeldByGrace    uint64            `json:"orphans_held_by_grace"`
-	OrphansDeleted        uint64            `json:"orphans_deleted"`
-	BlobDeleteFailures    int               `json:"blob_delete_failures"`
-	BytesReclaimed        int64             `json:"bytes_reclaimed"`
-	AbandonedMarkersFound int               `json:"abandoned_markers_found"`
-	MetadataOrphansFound  int               `json:"metadata_orphans_found"`
-	DurationSeconds       float64           `json:"duration_seconds"`
+	DryRun                bool    `json:"dry_run"`
+	LiveBackups           int     `json:"live_backups"`
+	BlobsTotal            uint64  `json:"blobs_total"`
+	OrphanBlobsConsidered uint64  `json:"orphan_blobs_considered"`
+	OrphansHeldByGrace    uint64  `json:"orphans_held_by_grace"`
+	OrphansDeleted        uint64  `json:"orphans_deleted"`
+	BlobDeleteFailures    int     `json:"blob_delete_failures"`
+	BytesReclaimed        int64   `json:"bytes_reclaimed"`
+	AbandonedMarkersFound int     `json:"abandoned_markers_found"`
+	MetadataOrphansFound  int     `json:"metadata_orphans_found"`
+	DurationSeconds       float64 `json:"duration_seconds"`
 	// DryRunCandidates lists every blob that would be deleted in a dry-run.
 	// Only populated when DryRun=true; nil otherwise.
-	DryRunCandidates      []OrphanCandidate `json:"dry_run_candidates,omitempty"`
+	DryRunCandidates []OrphanCandidate `json:"dry_run_candidates,omitempty"`
 }
 
 // Prune performs mark-and-sweep garbage collection of orphan blobs and

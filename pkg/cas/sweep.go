@@ -213,7 +213,7 @@ func (h *shardHead) current() remoteBlob { return h.blobs[h.idx] }
 // hash. It implements heap.Interface so container/heap drives the merge.
 type shardHeap []*shardHead
 
-func (h shardHeap) Len() int      { return len(h) }
+func (h shardHeap) Len() int { return len(h) }
 func (h shardHeap) Less(i, j int) bool {
 	return hashLess(h[i].current().hash, h[j].current().hash)
 }

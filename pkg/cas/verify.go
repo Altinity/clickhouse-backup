@@ -29,11 +29,11 @@ type VerifyOptions struct {
 
 // VerifyFailure describes a single blob that failed verification.
 type VerifyFailure struct {
-	Kind string `json:"kind"`            // "stat_error" | "missing" | "size_mismatch"
+	Kind string `json:"kind"` // "stat_error" | "missing" | "size_mismatch"
 	Path string `json:"path"`
 	Want uint64 `json:"want"`
-	Got  int64  `json:"got,omitempty"`  // present for size_mismatch
-	Err  string `json:"err,omitempty"`  // present for stat_error
+	Got  int64  `json:"got,omitempty"` // present for size_mismatch
+	Err  string `json:"err,omitempty"` // present for stat_error
 }
 
 // VerifyResult summarises what a Verify run found.

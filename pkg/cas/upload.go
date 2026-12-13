@@ -1169,15 +1169,15 @@ func buildBackupMetadata(name string, cfg Config, plan *uploadPlan, opts UploadO
 		dataFormat = opts.DataFormat
 	}
 	return &metadata.BackupMetadata{
-		BackupName:              name,
-		CreationDate:            time.Now().UTC(),
-		DataFormat:              dataFormat,
-		RBACSize:                opts.RBACSize,
-		ConfigSize:              opts.ConfigSize,
-		NamedCollectionsSize:    opts.NamedCollectionsSize,
-		Databases:               opts.Databases,
-		Functions:               opts.Functions,
-		Tables:                  tables,
+		BackupName:           name,
+		CreationDate:         time.Now().UTC(),
+		DataFormat:           dataFormat,
+		RBACSize:             opts.RBACSize,
+		ConfigSize:           opts.ConfigSize,
+		NamedCollectionsSize: opts.NamedCollectionsSize,
+		Databases:            opts.Databases,
+		Functions:            opts.Functions,
+		Tables:               tables,
 		CAS: &metadata.CASBackupParams{
 			LayoutVersion:   LayoutVersion,
 			InlineThreshold: cfg.InlineThreshold,

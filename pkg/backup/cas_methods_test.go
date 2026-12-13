@@ -278,7 +278,12 @@ func TestSnapshotObjectDiskHits_MultipleTablesMultipleDisks(t *testing.T) {
 // object-disk-backed table commits a schema-only CAS backup.
 func TestSnapshotMetadataObjectDiskHits_DetectsFullyRemoteTable(t *testing.T) {
 	root := t.TempDir()
-	must := func(err error) { t.Helper(); if err != nil { t.Fatal(err) } }
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	// One table with metadata JSON, NO shadow part directory.
 	must(os.MkdirAll(filepath.Join(root, "metadata", "db1"), 0o755))
@@ -337,7 +342,12 @@ func (r *fakeStoragePolicyResolver) DiskType(disk string) (string, error) {
 // silently no-ops for tables with special characters in identifiers.
 func TestSnapshotObjectDiskHits_DecodesNames(t *testing.T) {
 	root := t.TempDir()
-	must := func(err error) { t.Helper(); if err != nil { t.Fatal(err) } }
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	// Synthesize a shadow tree for db1.my-table on disk_s3 (the dir
 	// names are TablePathEncode'd by clickhouse-backup create).
@@ -353,7 +363,7 @@ func TestSnapshotObjectDiskHits_DecodesNames(t *testing.T) {
 
 	b := &Backuper{}
 	hits, err := b.snapshotObjectDiskHitsFromDisks(root, map[string]string{
-		"disk_s3": "s3",  // lowercase to match IsObjectDiskType's lowercase map
+		"disk_s3": "s3", // lowercase to match IsObjectDiskType's lowercase map
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -377,7 +387,12 @@ func TestSkipObjectDisks_ExclusionFiresFromSnapshot(t *testing.T) {
 	// Synthesize a local backup with one regular-disk table and one
 	// object-disk-backed table.
 	root := t.TempDir()
-	must := func(err error) { t.Helper(); if err != nil { t.Fatal(err) } }
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	mkPart := func(disk, db, table string) {
 		p := filepath.Join(root, "shadow", db, table, disk, "all_1_1_0")
 		must(os.MkdirAll(p, 0o755))

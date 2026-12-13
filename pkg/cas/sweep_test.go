@@ -53,7 +53,7 @@ func TestSweep_ReturnsOnlyUnreferencedAndOldEnough(t *testing.T) {
 	f := fakedst.New()
 	cp := "cas/c1/"
 	now := time.Now()
-	old := now.Add(-2 * time.Hour)   // beyond grace
+	old := now.Add(-2 * time.Hour)      // beyond grace
 	fresh := now.Add(-30 * time.Minute) // within grace
 
 	// b1, b2 referenced; b3 unreferenced+old; b4 unreferenced+fresh; b5 referenced
@@ -192,7 +192,7 @@ func TestSweep_ManyShardsParallel(t *testing.T) {
 	// Sprinkle blobs across many shard prefixes.
 	var hs []cas.Hash128
 	for i := uint64(0); i < 50; i++ {
-		h := cas.Hash128{Low: i*0x1010101, High: i}
+		h := cas.Hash128{Low: i * 0x1010101, High: i}
 		putBlobAt(t, f, cp, h, old)
 		hs = append(hs, h)
 	}
