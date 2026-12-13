@@ -453,6 +453,12 @@ func (api *APIServer) actions(w http.ResponseWriter, r *http.Request) {
 				api.writeError(w, http.StatusInternalServerError, row.Command, err)
 				return
 			}
+		case "tables":
+			actionsResults, err = api.actionsTablesHandler(row, args, actionsResults)
+			if err != nil {
+				api.writeError(w, http.StatusInternalServerError, row.Command, err)
+				return
+			}
 		case "delete":
 			actionsResults, err = api.actionsDeleteHandler(row, args, actionsResults)
 			if err != nil {
@@ -490,6 +496,23 @@ func (api *APIServer) actionsDeleteHandler(row status.ActionRow, args []string, 
 		Operation: row.Command,
 	})
 	log.Info().Msg("DELETED")
+	return actionsResults, nil
+}
+
+// actionsTablesHandler runs `tables` synchronously, the INSERT INTO system.backup_actions returns when the JSON of the tables
+// is already in the result of the status row. `tables` only reads, so it runs even when another command is in progress,
+// https://github.com/Altinity/clickhouse-backup/issues/1688
+func (api *APIServer) actionsTablesHandler(row status.ActionRow, args []string, actionsResults []actionsResultsRow) ([]actionsResultsRow, error) {
+	commandId, _ := status.Current.Start(row.Command)
+	err := api.newCliApp().Run(context.Background(), append([]string{"clickhouse-backup", "-c", api.configPath, "--command-id", strconv.FormatInt(int64(commandId), 10)}, args...))
+	status.Current.Stop(commandId, err)
+	if err != nil {
+		return actionsResults, err
+	}
+	actionsResults = append(actionsResults, actionsResultsRow{
+		Status:    "success",
+		Operation: row.Command,
+	})
 	return actionsResults, nil
 }
 

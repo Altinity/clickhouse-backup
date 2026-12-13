@@ -112,13 +112,14 @@ func shardedMacrosWithSameValues(declared []string, used map[string]struct{}, ma
 // One query reads the host name and system.macros, so they come from the same replica, two cluster() queries can pick
 // different replicas of one shard, https://github.com/Altinity/clickhouse-backup/issues/1702
 // LEFT JOIN of a subquery runs on each replica and keeps a replica with empty system.macros as one row with an empty macro,
-// ifNull keeps the columns String when the profile sets join_use_nulls=1
+// ifNull keeps the columns String when the profile sets join_use_nulls=1,
+// explicit ALL and unqualified columns are required by ClickHouse 1.1.54394, which rejects `m.macro` and a JOIN without strictness
 func (b *Backuper) getShardMacros(ctx context.Context, cluster string) (shardMacros, error) {
 	var rows []shardMacroRow
 	query := fmt.Sprintf(
-		"SELECT hostName() AS host, ifNull(m.macro, '') AS macro, ifNull(m.substitution, '') AS substitution "+
+		"SELECT hostName() AS host, ifNull(macro, '') AS macro, ifNull(substitution, '') AS substitution "+
 			"FROM cluster(%s, system.one) AS o "+
-			"LEFT JOIN (SELECT toUInt8(0) AS dummy, macro, substitution FROM system.macros) AS m USING dummy",
+			"ALL LEFT JOIN (SELECT toUInt8(0) AS dummy, macro, substitution FROM system.macros) AS m USING dummy",
 		chQuote(cluster),
 	)
 	if err := b.ch.SelectContext(ctx, &rows, query); err != nil {
@@ -251,6 +252,64 @@ func (b *Backuper) nonShardedReplicatedTables(ctx context.Context, cluster strin
 	return nonSharded, nil
 }
 
+// getNonShardedCheckClusterReplicas returns skip_check_non_sharded_replicated_tables_cluster with applied macros and its replicas from system.clusters
+func (b *Backuper) getNonShardedCheckClusterReplicas(ctx context.Context) (string, []clusterReplica, error) {
+	clusterName := strings.TrimSpace(b.cfg.ClickHouse.SkipCheckNonShardedReplicatedTablesCluster)
+	if clusterName == "" {
+		return "", nil, errors.New("skip_check_non_sharded_replicated_tables_cluster is empty")
+	}
+	cluster, err := b.ch.ApplyMacros(ctx, clusterName)
+	if err != nil {
+		return "", nil, errors.Wrapf(err, "can't apply macros to skip_check_non_sharded_replicated_tables_cluster=%s", clusterName)
+	}
+	var replicas []clusterReplica
+	if err = b.ch.SelectContext(ctx, &replicas, "SELECT shard_num, replica_num, host_name, port, is_local FROM system.clusters WHERE cluster=?", cluster); err != nil {
+		return "", nil, errors.Wrap(err, "can't read system.clusters")
+	}
+	return cluster, replicas, nil
+}
+
+// setReplicatedRowsSharded sets TableRow.Sharded of Replicated* tables of a backup, tables holds the metadata of the rows
+// which were read successfully. A table is sharded when its zookeeper path resolves to different values on the shards of
+// skip_check_non_sharded_replicated_tables_cluster, it fails when the cluster can't be resolved, so a client never gets
+// Replicated* tables without the answer, https://github.com/Altinity/clickhouse-backup/issues/1688
+func (b *Backuper) setReplicatedRowsSharded(ctx context.Context, rows []TableRow, tables ListOfTables) error {
+	replicated := make(ListOfTables, 0)
+	for _, table := range tables {
+		if replicatedEngineZookeeperPathRE.MatchString(table.Query) {
+			replicated = append(replicated, table)
+		}
+	}
+	if len(replicated) == 0 {
+		return nil
+	}
+	cluster, replicas, err := b.getNonShardedCheckClusterReplicas(ctx)
+	if err != nil {
+		return errors.Wrap(err, "can't detect sharded replicated tables")
+	}
+	if len(replicas) == 0 {
+		return errors.Errorf("can't detect sharded replicated tables: cluster '%s' from skip_check_non_sharded_replicated_tables_cluster not found in system.clusters", cluster)
+	}
+	nonSharded, err := b.nonShardedReplicatedTables(ctx, cluster, countShards(replicas), replicated)
+	if err != nil {
+		return errors.Wrap(err, "can't detect sharded replicated tables")
+	}
+	isReplicated := make(map[metadata.TableTitle]struct{}, len(replicated))
+	for _, table := range replicated {
+		isReplicated[metadata.TableTitle{Database: table.Database, Table: table.Table}] = struct{}{}
+	}
+	for i := range rows {
+		title := metadata.TableTitle{Database: rows[i].Database, Table: rows[i].Table}
+		if _, ok := isReplicated[title]; !ok {
+			continue
+		}
+		_, isNonSharded := nonSharded[title]
+		sharded := !isNonSharded
+		rows[i].Sharded = &sharded
+	}
+	return nil
+}
+
 // getNonShardedReplicatedTablesSkipData returns the tables whose data shall not be restored on this node:
 // replicated tables with one zookeeper path on the whole cluster when this node is not the first replica of the first shard
 // of skip_check_non_sharded_replicated_tables_cluster, their schema is restored and the data is replicated from the node
@@ -270,17 +329,9 @@ func (b *Backuper) getNonShardedReplicatedTablesSkipData(ctx context.Context, ta
 	if !hasReplicated {
 		return nil, nil
 	}
-	clusterName := strings.TrimSpace(b.cfg.ClickHouse.SkipCheckNonShardedReplicatedTablesCluster)
-	if clusterName == "" {
-		return nil, errors.New("skip_restore_non_sharded_replicated_tables: skip_check_non_sharded_replicated_tables_cluster is empty")
-	}
-	cluster, err := b.ch.ApplyMacros(ctx, clusterName)
+	cluster, replicas, err := b.getNonShardedCheckClusterReplicas(ctx)
 	if err != nil {
-		return nil, errors.Wrapf(err, "skip_restore_non_sharded_replicated_tables: can't apply macros to skip_check_non_sharded_replicated_tables_cluster=%s", clusterName)
-	}
-	var replicas []clusterReplica
-	if err = b.ch.SelectContext(ctx, &replicas, "SELECT shard_num, replica_num, host_name, port, is_local FROM system.clusters WHERE cluster=?", cluster); err != nil {
-		return nil, errors.Wrap(err, "skip_restore_non_sharded_replicated_tables: can't read system.clusters")
+		return nil, errors.Wrap(err, "skip_restore_non_sharded_replicated_tables")
 	}
 	owner, isOwner, err := nonShardedReplicatedOwner(cluster, replicas)
 	if err != nil {
