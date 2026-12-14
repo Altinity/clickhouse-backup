@@ -53,7 +53,7 @@ require (
 	golang.org/x/mod v0.43.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/text v0.44.0
-	google.golang.org/api v0.317.0
+	google.golang.org/api v0.318.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 
