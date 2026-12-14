@@ -4,6 +4,10 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/Altinity/clickhouse-backup/v2/pkg/clickhouse"
+	"github.com/Altinity/clickhouse-backup/v2/pkg/common"
+	"github.com/Altinity/clickhouse-backup/v2/pkg/metadata"
 )
 
 func TestIsSkipProjections(t *testing.T) {
@@ -148,5 +152,43 @@ func TestHardlinkPart(t *testing.T) {
 	err := HardlinkPart(filepath.Join(t.TempDir(), "all_2_2_0"), filepath.Join(t.TempDir(), "dst"))
 	if !os.IsNotExist(err) {
 		t.Errorf("a missing part must return a not-exist error, got %v", err)
+	}
+}
+
+// diff backup created by v2.6.x and earlier has only checksums, MoveShadowToBackup must calculate checksums for
+// required parts even when computeChecksums=false (ClickHouse 19.11+ uses hash_of_all_files)
+func TestMoveShadowToBackupRequiredPartChecksums(t *testing.T) {
+	shadowPath := t.TempDir()
+	backupPartsPath := t.TempDir()
+	for _, name := range []string{"all_1_1_0", "all_2_2_0", "all_3_3_0"} {
+		partPath := filepath.Join(shadowPath, "store", "abc", "abcdef", name)
+		if err := os.MkdirAll(partPath, 0750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(partPath, "checksums.txt"), []byte("checksums of "+name), 0640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	disk := clickhouse.Disk{Name: "default", Type: "local"}
+	diffTable := metadata.TableMetadata{
+		Database:       "db",
+		Table:          "table",
+		Parts:          map[string][]metadata.Part{"default": {{Name: "all_1_1_0"}, {Name: "all_2_2_0"}}},
+		Checksums:      map[string]uint64{"all_1_1_0": 1},
+		HashOfAllFiles: map[string]string{"all_2_2_0": "h2"},
+	}
+	parts, _, checksums, err := MoveShadowToBackup(shadowPath, backupPartsPath, nil, &clickhouse.Table{Database: "db", Name: "table"}, diffTable, disk, nil, 25008000, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parts) != 3 {
+		t.Fatalf("expected 3 parts, got %v", parts)
+	}
+	expected, err := common.CalculateChecksum(filepath.Join(shadowPath, "store", "abc", "abcdef", "all_1_1_0"), "checksums.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(checksums) != 1 || checksums["all_1_1_0"] != expected {
+		t.Fatalf("expected checksums only for all_1_1_0=%d, got %v", expected, checksums)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Altinity/clickhouse-backup/v2/pkg/clickhouse"
+	"github.com/Altinity/clickhouse-backup/v2/pkg/common"
 	"github.com/Altinity/clickhouse-backup/v2/pkg/config"
 	"github.com/Altinity/clickhouse-backup/v2/pkg/metadata"
 	"github.com/Altinity/clickhouse-backup/v2/pkg/storage"
@@ -268,4 +269,44 @@ func TestUploadBackupRelatedDirStatDoesNotReupload(t *testing.T) {
 			require.EqualValues(t, 42, size)
 		})
 	}
+}
+
+// diff backup created by v2.6.x and earlier has only checksums, v2.7.0+ writes only hash_of_all_files for ClickHouse 19.11+,
+// the checksums of the new parts must be calculated from the local backup instead of re-uploading every part
+func TestMarkDuplicatedPartsDiffWithChecksumsOnly(t *testing.T) {
+	diskPath := t.TempDir()
+	b := &Backuper{DiskToPathMap: map[string]string{"default": diskPath}}
+	backup := &metadata.BackupMetadata{BackupName: "increment", RequiredBackup: "full_v2_6"}
+	disks := []clickhouse.Disk{{Name: "default", Type: "local"}}
+	partsChecksums := map[string]uint64{}
+	for _, name := range []string{"all_1_1_0", "all_2_2_0"} {
+		partPath := path.Join(diskPath, "backup", "increment", "shadow", "db", "table", "default", name)
+		require.NoError(t, os.MkdirAll(partPath, 0750))
+		require.NoError(t, os.WriteFile(path.Join(partPath, "checksums.txt"), []byte("checksums of "+name), 0640))
+		c, err := common.CalculateChecksum(partPath, "checksums.txt")
+		require.NoError(t, err)
+		partsChecksums[name] = c
+	}
+	existsTable := &metadata.TableMetadata{
+		Database:  "db",
+		Table:     "table",
+		Parts:     map[string][]metadata.Part{"default": {{Name: "all_1_1_0"}, {Name: "all_2_2_0"}, {Name: "all_3_3_0"}}},
+		Checksums: map[string]uint64{"all_1_1_0": partsChecksums["all_1_1_0"], "all_2_2_0": partsChecksums["all_2_2_0"] + 1, "all_3_3_0": 3},
+	}
+	newTable := &metadata.TableMetadata{
+		Database:       "db",
+		Table:          "table",
+		Parts:          map[string][]metadata.Part{"default": {{Name: "all_1_1_0"}, {Name: "all_2_2_0"}, {Name: "all_3_3_0"}}},
+		HashOfAllFiles: map[string]string{"all_1_1_0": "h1", "all_2_2_0": "h2", "all_3_3_0": "h3"},
+	}
+	b.markDuplicatedParts(backup, existsTable, newTable, disks, false)
+	required := map[string]bool{}
+	for _, p := range newTable.Parts["default"] {
+		required[p.Name] = p.Required
+	}
+	require.Equal(t, map[string]bool{
+		"all_1_1_0": true,  // same checksums
+		"all_2_2_0": false, // content changed
+		"all_3_3_0": false, // checksums.txt absent in the local backup
+	}, required)
 }

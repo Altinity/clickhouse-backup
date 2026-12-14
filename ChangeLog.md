@@ -1,6 +1,7 @@
 # v2.8.5
 BUG FIXES
 - `ftp` no longer leaks a pooled connection when a file read fails, for example a 550 on `metadata.json` of a broken backup; the reader kept the connection and callers don't close it on error, so after `ftp.concurrency * 4` failed reads every later read blocked and `list`, `download` and `restore` hung, fix [#1724](https://github.com/Altinity/clickhouse-backup/issues/1724)
+- `upload --diff-from-remote`, `upload --diff-from` and `create --diff-from-remote` on top of a backup created by v2.6.x and earlier no longer re-upload every part; such backups keep only `checksums` while v2.7.0+ keeps only `hash_of_all_files` for ClickHouse 19.11+, so every part matched by name failed the content check, now checksums are calculated for these parts from the local backup or shadow
 
 # v2.8.4
 NEW FEATURES
