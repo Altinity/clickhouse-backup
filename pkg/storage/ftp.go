@@ -216,12 +216,17 @@ func (f *FTP) GetFileReaderAbsolute(ctx context.Context, key string) (io.ReadClo
 		return nil, errors.Wrap(err, "FTP GetFileReaderAbsolute getConnection")
 	}
 	resp, err := client.Retr(key)
+	if err != nil {
+		// Callers don't Close the reader on error, so give the connection back here.
+		f.returnConnectionToPool(ctx, where, client)
+		return nil, err
+	}
 	return &FTPFileReader{
 		Response: resp,
 		pool:     f,
 		ctx:      ctx,
 		client:   client,
-	}, err
+	}, nil
 }
 
 func (f *FTP) GetFileReaderWithLocalPath(ctx context.Context, key, _ string, _ int64) (io.ReadCloser, error) {

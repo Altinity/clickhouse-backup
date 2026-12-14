@@ -1,3 +1,7 @@
+# v2.8.5
+BUG FIXES
+- `ftp` no longer leaks a pooled connection when a file read fails, for example a 550 on `metadata.json` of a broken backup; the reader kept the connection and callers don't close it on error, so after `ftp.concurrency * 4` failed reads every later read blocked and `list`, `download` and `restore` hung, fix [#1724](https://github.com/Altinity/clickhouse-backup/issues/1724)
+
 # v2.8.4
 NEW FEATURES
 - add `api.metrics_listen` (`API_METRICS_LISTEN`), when not empty and `api.enable_metrics: true`, `/metrics` is served by a separate HTTP server on this address, which serves only `/metrics` and `/health`, and is no longer registered on `api.listen`; the REST API and integration tables can stay on `127.0.0.1` while Prometheus scrapes metrics from outside the pod, the metrics server doesn't require `api.username` / `api.password` (like `/metrics` on `api.listen`) and uses the same TLS settings as `api.listen`, empty by default keeps previous behavior, fix [#1680](https://github.com/Altinity/clickhouse-backup/issues/1680)
