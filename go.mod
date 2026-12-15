@@ -11,10 +11,10 @@ require (
 	github.com/aws/aws-sdk-go-v2 v1.50.0
 	github.com/aws/aws-sdk-go-v2/config v1.34.0
 	github.com/aws/aws-sdk-go-v2/credentials v1.22.0
-	github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager v0.6.7
-	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.0
+	github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager v0.6.3
+	github.com/aws/aws-sdk-go-v2/service/s3 v1.118.1
 	github.com/aws/aws-sdk-go-v2/service/sts v1.57.0
-	github.com/aws/smithy-go v1.31.0
+	github.com/aws/smithy-go v1.30.1
 	github.com/buger/jsonparser v1.7.0
 	github.com/djherbis/buffer v1.2.1
 	github.com/djherbis/nio/v3 v3.0.1
@@ -178,3 +178,5 @@ require (
 )
 
 go 1.27.0
+
+exclude github.com/aws/aws-sdk-go-v2/service/s3 v1.119.0
