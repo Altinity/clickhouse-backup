@@ -376,8 +376,8 @@ func MoveShadowToBackup(shadowPath, backupPartsPath string, partitionsBackupMap 
 	parts := make([]metadata.Part, 0)
 	partSizes := make(map[string]uint64)
 	checksums := make(map[string]uint64)
-	calcChecksums := func(partName, partPath string) error {
-		if !computeChecksums {
+	calcChecksums := func(partName, partPath string, force bool) error {
+		if !computeChecksums && !force {
 			return nil
 		}
 		c, err := common.CalculateChecksum(partPath, "checksums.txt")
@@ -416,7 +416,11 @@ func MoveShadowToBackup(shadowPath, backupPartsPath string, partitionsBackupMap 
 		if tableDiffFromRemote.Database != "" && tableDiffFromRemote.Table != "" && len(tableDiffFromRemote.Parts) > 0 && len(tableDiffFromRemote.Parts[disk.Name]) > 0 {
 			parts, isRequiredPartFound, partExists = addRequiredPartIfNotExists(parts, pathParts[3], tableDiffFromRemote, disk)
 			if isRequiredPartFound && !partExists {
-				if err := calcChecksums(pathParts[3], filePath); err != nil {
+				// diff backups created by v2.6.x and earlier have only checksums, without hash_of_all_files,
+				// calculate checksums anyway to compare the part content with them
+				_, diffHasHash := tableDiffFromRemote.HashOfAllFiles[pathParts[3]]
+				_, diffHasChecksum := tableDiffFromRemote.Checksums[pathParts[3]]
+				if err := calcChecksums(pathParts[3], filePath, diffHasChecksum && !diffHasHash); err != nil {
 					return errors.Wrap(err, "calcChecksums(isRequiredPartFound=true)")
 				}
 			}
@@ -434,7 +438,7 @@ func MoveShadowToBackup(shadowPath, backupPartsPath string, partitionsBackupMap 
 				parts = append(parts, metadata.Part{
 					Name: pathParts[3],
 				})
-				if err := calcChecksums(pathParts[3], filePath); err != nil {
+				if err := calcChecksums(pathParts[3], filePath, false); err != nil {
 					return errors.Wrap(err, "calcChecksums")
 				}
 			}

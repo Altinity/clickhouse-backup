@@ -1128,6 +1128,11 @@ func (b *Backuper) markDuplicatedParts(backup *metadata.BackupMetadata, existsTa
 				}
 			} else if diffCksum, ok := existsTable.Checksums[name]; ok {
 				newCksum, newOk := newTable.Checksums[name]
+				if !newOk {
+					// diff backups created by v2.6.x and earlier have only checksums, v2.7.0+ has only hash_of_all_files
+					// for ClickHouse 19.11+, calculate checksums from the local backup part to compare them
+					newCksum, newOk = b.calculateLocalPartChecksum(backup.BackupName, newTable, disk, name)
+				}
 				if !newOk || diffCksum != newCksum {
 					log.Debug().Msgf("part %s.%s/%s name matched diff backup %s but checksums mismatch (%d vs %d), will be re-uploaded", existsTable.Database, existsTable.Table, name, backup.RequiredBackup, diffCksum, newCksum)
 					continue
@@ -1146,6 +1151,17 @@ func (b *Backuper) markDuplicatedParts(backup *metadata.BackupMetadata, existsTa
 			newParts[i].Required = true
 		}
 	}
+}
+
+// calculateLocalPartChecksum - CRC64 of checksums.txt for the part of the local backup, the same value backups created by v2.6.x and earlier store in checksums
+func (b *Backuper) calculateLocalPartChecksum(backupName string, table *metadata.TableMetadata, disk, partName string) (uint64, bool) {
+	partPath := path.Join(b.DiskToPathMap[disk], "backup", backupName, "shadow", common.TablePathEncode(table.Database), common.TablePathEncode(table.Table), disk, partName)
+	c, err := common.CalculateChecksum(partPath, "checksums.txt")
+	if err != nil {
+		log.Warn().Err(err).Str("part", partPath).Msg("can't calculate checksums, part will be re-uploaded")
+		return 0, false
+	}
+	return c, true
 }
 
 // isCrossDiskReuseCompatible - a part moved between two disks can be referenced from the diff backup
