@@ -117,7 +117,8 @@ func (tm *TableMetadata) validatePathElements() error {
 				return invalidErr("disk name", disk)
 			}
 			for _, part := range parts {
-				if !isValidPathElement(part.Name) {
+				// embedded backups keep part names from the remote directory listing, like `/all_1_1_0/`
+				if !isValidPathElement(strings.Trim(part.Name, "/")) {
 					return invalidErr("part name", part.Name)
 				}
 				if part.RebalancedDisk != "" && !isValidPathElement(part.RebalancedDisk) {
