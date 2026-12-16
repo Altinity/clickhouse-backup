@@ -5,6 +5,10 @@ import (
 	"github.com/rs/zerolog/log"
 	"os"
 	"path"
+	"strings"
+
+	"github.com/google/uuid"
+	"github.com/pkg/errors"
 )
 
 type TableMetadata struct {
@@ -84,6 +88,69 @@ func (tm *TableMetadata) Save(location string, metadataOnly bool) (uint64, error
 		return 0, err
 	}
 	return uint64(len(body)), os.WriteFile(location, body, 0640)
+}
+
+// UnmarshalJSON rejects table metadata whose names become filesystem path elements during download and restore
+// (disk names, part names, archive names, table UUID) but could escape the backup and table data directories.
+// Table metadata is read from remote storage, a crafted one must not hardlink or write files outside them,
+// https://github.com/Altinity/clickhouse-backup/issues/1732
+func (tm *TableMetadata) UnmarshalJSON(data []byte) error {
+	type tableMetadataAlias TableMetadata
+	if err := json.Unmarshal(data, (*tableMetadataAlias)(tm)); err != nil {
+		return err
+	}
+	return tm.validatePathElements()
+}
+
+func (tm *TableMetadata) validatePathElements() error {
+	invalidErr := func(field, value string) error {
+		return errors.Errorf("table metadata `%s`.`%s` contains invalid %s %q, it can't be used as a path element", tm.Database, tm.Table, field, value)
+	}
+	if tm.UUID != "" {
+		if _, err := uuid.Parse(tm.UUID); err != nil || len(tm.UUID) != 36 {
+			return invalidErr("uuid", tm.UUID)
+		}
+	}
+	for _, partsByDisk := range []map[string][]Part{tm.Parts, tm.BrokenParts} {
+		for disk, parts := range partsByDisk {
+			if !isValidPathElement(disk) {
+				return invalidErr("disk name", disk)
+			}
+			for _, part := range parts {
+				// embedded backups keep part names from the remote directory listing, like `/all_1_1_0/`
+				if !isValidPathElement(strings.Trim(part.Name, "/")) {
+					return invalidErr("part name", part.Name)
+				}
+				if part.RebalancedDisk != "" && !isValidPathElement(part.RebalancedDisk) {
+					return invalidErr("rebalanced disk name", part.RebalancedDisk)
+				}
+			}
+		}
+	}
+	for disk, files := range tm.Files {
+		if !isValidPathElement(disk) {
+			return invalidErr("disk name", disk)
+		}
+		for _, file := range files {
+			if !isValidPathElement(file) {
+				return invalidErr("archive name", file)
+			}
+		}
+	}
+	for file, disk := range tm.RebalancedFiles {
+		if !isValidPathElement(file) {
+			return invalidErr("archive name", file)
+		}
+		if !isValidPathElement(disk) {
+			return invalidErr("rebalanced disk name", disk)
+		}
+	}
+	return nil
+}
+
+// isValidPathElement - a single directory entry name, which can't refer to the current or the parent directory
+func isValidPathElement(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\\\x00")
 }
 
 func (tm *TableMetadata) Load(location string) (uint64, error) {
