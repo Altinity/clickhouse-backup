@@ -285,6 +285,11 @@ clickhouse:
   timeout: 5m                  # CLICKHOUSE_TIMEOUT
   freeze_by_part: false        # CLICKHOUSE_FREEZE_BY_PART, allow freezing by part instead of freezing the whole table
   freeze_by_part_where: ""     # CLICKHOUSE_FREEZE_BY_PART_WHERE, allow parts filtering during freezing when freeze_by_part: true
+  # CLICKHOUSE_APPLY_PATCHES_BEFORE_FREEZE, run `ALTER TABLE ... APPLY PATCHES IN PARTITION ID ...` with mutations_sync=1 before FREEZE / embedded BACKUP
+  # for the partitions which have active patch parts of lightweight updates (`UPDATE`, `DELETE` with lightweight_delete_mode='lightweight_update', ClickHouse 25.7+),
+  # FREEZE and BACKUP skip patch parts, without this option restore brings back the deleted rows and the old values, https://github.com/Altinity/clickhouse-backup/issues/1734
+  # the mutated parts get new names, so the next incremental backup uploads them again; updates which arrive between APPLY PATCHES and FREEZE are still not backed up
+  apply_patches_before_freeze: false
   secure: false                # CLICKHOUSE_SECURE, use TLS encryption for connection
   skip_verify: false           # CLICKHOUSE_SKIP_VERIFY, skip certificate verification and allow potential certificate warnings
   sync_replicated_tables: true # CLICKHOUSE_SYNC_REPLICATED_TABLES

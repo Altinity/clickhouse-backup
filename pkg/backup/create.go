@@ -709,6 +709,17 @@ func (b *Backuper) createBackupEmbedded(ctx context.Context, backupName, baseBac
 				}
 			}
 
+			// BACKUP skips patch parts the same way FREEZE does, https://github.com/Altinity/clickhouse-backup/issues/1734
+			if doBackupData && !b.EmbeddedOnClusterWorker {
+				for i := range tables {
+					if tables[i].Skip {
+						continue
+					}
+					if err := b.ch.ApplyPatches(ctx, &tables[i], partitionsIdMap[metadata.TableTitle{Database: tables[i].Database, Table: tables[i].Name}]); err != nil {
+						return errors.Wrap(err, "b.ch.ApplyPatches")
+					}
+				}
+			}
 			backupSQL, tablesSizeSQL, err := b.generateEmbeddedBackupSQL(ctx, backupName, schemaOnly, tables, tablesTitle, partitionsNameList, l, baseBackup, version)
 			if err != nil {
 				return errors.Wrap(err, "b.generateEmbeddedBackupSQL")
@@ -1205,6 +1216,13 @@ func (b *Backuper) AddTableToLocalBackup(ctx context.Context, backupName string,
 			logger.Warn().Str("engine", table.Engine).Msg("supports only schema backup")
 		}
 		return nil, nil, nil, nil, nil, nil, nil
+	}
+	// https://github.com/Altinity/clickhouse-backup/issues/1734
+	if err := b.ch.ApplyPatches(ctx, table, partitionsIdsMap); err != nil {
+		if !b.ch.IsIgnorableNotExistsError(err) {
+			return nil, nil, nil, nil, nil, nil, errors.Wrap(err, "b.ch.ApplyPatches")
+		}
+		logger.Warn().Msgf("can't apply patches: %v", err)
 	}
 	// ALTER TABLE FREEZE/UNFREEZE are rejected for a table whose storage policy has plain/plain_rewritable disks
 	// (see checkAlterPartitionIsPossible in ClickHouse MergeTreeData.cpp), snapshot such a table from the live
