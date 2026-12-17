@@ -1114,6 +1114,50 @@ func (ch *ClickHouse) FreezeTable(ctx context.Context, table *Table, name string
 	return nil
 }
 
+// ApplyPatches materializes the patch parts of lightweight updates into the data parts before FREEZE or BACKUP,
+// both skip patch parts, https://github.com/Altinity/clickhouse-backup/issues/1734. Only the partitions which have
+// active patch parts are mutated, a partition without patches would get all its parts renamed by the mutation and
+// re-uploaded by the next incremental backup. A patch part lives in the partition `patch-<32 hex hash>-<original
+// partition id>`, APPLY PATCHES takes the original one. Patch parts and APPLY PATCHES exist since 25.7
+func (ch *ClickHouse) ApplyPatches(ctx context.Context, table *Table, partitionsIdsMap common.EmptyMap) error {
+	if !ch.Config.ApplyPatchesBeforeFreeze || !strings.HasSuffix(table.Engine, "MergeTree") {
+		return nil
+	}
+	version, err := ch.GetVersion(ctx)
+	if err != nil {
+		return errors.Wrap(err, "ApplyPatches: get version")
+	}
+	if version < 25007000 {
+		return nil
+	}
+	var partitions []struct {
+		PartitionID string `ch:"original_partition_id"`
+	}
+	query := "SELECT DISTINCT substr(partition_id, 40) AS original_partition_id FROM system.parts WHERE database=? AND `table`=? AND active AND startsWith(partition_id, 'patch-') ORDER BY original_partition_id"
+	if err = ch.SelectContext(ctx, &partitions, query, table.Database, table.Name); err != nil {
+		return errors.Wrapf(err, "can't get partitions with patch parts for `%s`.`%s`", table.Database, table.Name)
+	}
+	commands := make([]string, 0, len(partitions))
+	for _, p := range partitions {
+		if len(partitionsIdsMap) != 0 {
+			if _, exists := partitionsIdsMap[p.PartitionID]; !exists {
+				continue
+			}
+		}
+		commands = append(commands, fmt.Sprintf("APPLY PATCHES IN PARTITION ID '%s'", p.PartitionID))
+	}
+	if len(commands) == 0 {
+		return nil
+	}
+	// mutations_sync=1 waits for the local replica only, the one FREEZE reads; 2 would hang on an unavailable replica
+	query = fmt.Sprintf("ALTER TABLE `%s`.`%s` %s SETTINGS mutations_sync=1", table.Database, table.Name, strings.Join(commands, ", "))
+	log.Info().Str("table", fmt.Sprintf("%s.%s", table.Database, table.Name)).Int("partitions", len(commands)).Msg("apply patches")
+	if err = ch.QueryContext(ctx, query); err != nil {
+		return errors.Wrapf(err, "can't apply patches for `%s`.`%s`", table.Database, table.Name)
+	}
+	return nil
+}
+
 // AttachDataParts - execute ALTER TABLE ... ATTACH PART command for specific table
 func (ch *ClickHouse) AttachDataParts(table metadata.TableMetadata, dstTable Table) error {
 	if dstTable.Database != "" && dstTable.Database != table.Database {
