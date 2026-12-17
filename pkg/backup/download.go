@@ -201,7 +201,10 @@ func (b *Backuper) Download(backupName string, tablePattern string, partitions [
 	}
 	defer unlockBackupDir()
 
-	if !schemaOnly && !b.cfg.General.DownloadByPart && remoteBackup.RequiredBackup != "" {
+	// RESTORE of a native incremental backup reads unchanged files from `base_backup=Disk(...)`, there is no per-part
+	// download for embedded backups, so the whole base shall be on embedded_backup_disk, https://github.com/Altinity/clickhouse-backup/issues/1735
+	isEmbeddedOnDisk := isEmbeddedBackup && b.cfg.ClickHouse.EmbeddedBackupDisk != ""
+	if !schemaOnly && (!b.cfg.General.DownloadByPart || isEmbeddedOnDisk) && remoteBackup.RequiredBackup != "" {
 		// The recursive Download reuses this *Backuper and its initDisksPathsAndBackupDestination
 		// overwrites b.dst, then closes it via the child's deferred Close on return. Save and
 		// restore our own BackupDestination so the parent keeps using its still-open b.dst for
@@ -212,6 +215,10 @@ func (b *Backuper) Download(backupName string, tablePattern string, partitions [
 		b.dst = parentDst
 		if err != nil && !errors.Is(err, ErrBackupIsAlreadyExists) {
 			return errors.Wrap(err, "download RequiredBackup")
+		}
+		// the recursive Download closes b.ch via its deferred Close as well
+		if err = b.ch.Connect(); err != nil {
+			return errors.Wrap(err, "can't reconnect to clickhouse after download RequiredBackup")
 		}
 	}
 

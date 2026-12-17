@@ -69,7 +69,13 @@ func (env *TestEnvironment) runMainIntegrationScenario(t *testing.T, remoteStora
 
 	log.Debug().Msg("Create increment1 with data")
 	incrementData := generateIncrementTestData(t, r, env, remoteStorageType, createAllTypesOfObjectTables, defaultIncrementData(), 1)
-	env.DockerExecNoError(r, "clickhouse-backup", "clickhouse-backup", "-c", "/etc/clickhouse-backup/"+backupConfig, "create", "--tables", tablesPattern, incrementBackupName)
+	createIncrementArgs := []string{"clickhouse-backup", "-c", "/etc/clickhouse-backup/" + backupConfig, "create", "--tables", tablesPattern}
+	// `upload --diff-from-remote` can't make an embedded backup incremental, native BACKUP gets `base_backup` only during create
+	// https://github.com/Altinity/clickhouse-backup/issues/1735
+	if strings.HasPrefix(remoteStorageType, "EMBEDDED") {
+		createIncrementArgs = append(createIncrementArgs, "--diff-from-remote", fullBackupName)
+	}
+	env.DockerExecNoError(r, "clickhouse-backup", append(createIncrementArgs, incrementBackupName)...)
 
 	// https://github.com/Altinity/clickhouse-backup/pull/900
 	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.8") >= 0 {
@@ -92,8 +98,8 @@ func (env *TestEnvironment) runMainIntegrationScenario(t *testing.T, remoteStora
 	r.NoError(err)
 	r.Equal(2, len(strings.Split(strings.Trim(out, " \t\r\n"), "\n")), "expect '2' backups exists in backup directory")
 	log.Debug().Msg("Delete backup")
-	env.DockerExecNoError(r, "clickhouse-backup", "clickhouse-backup", "-c", "/etc/clickhouse-backup/"+backupConfig, "delete", "local", fullBackupName)
 	env.DockerExecNoError(r, "clickhouse-backup", "clickhouse-backup", "-c", "/etc/clickhouse-backup/"+backupConfig, "delete", "local", incrementBackupName)
+	env.DockerExecNoError(r, "clickhouse-backup", "clickhouse-backup", "-c", "/etc/clickhouse-backup/"+backupConfig, "delete", "local", fullBackupName)
 	out, err = env.DockerExecOut("clickhouse-backup", "bash", "-ce", "ls -lha "+backupDir)
 	r.NoError(err)
 	r.NotContains(strings.Trim(out, " \t\r\n"), t.Name(), "expect no backup exists in backup directory")
