@@ -1984,7 +1984,35 @@ func (b *Backuper) fixEmbeddedMetadataRemote(ctx context.Context, backupName str
 	return nil
 }
 
+// fixEmbeddedMetadataLocal fixes metadata of backupName and of every local backup in its RequiredBackup chain, RESTORE of
+// a native incremental backup reads `use_base` files, unchanged .sql included, from the base backup,
+// https://github.com/Altinity/clickhouse-backup/issues/1735
 func (b *Backuper) fixEmbeddedMetadataLocal(ctx context.Context, backupName string, backupMetadata metadata.BackupMetadata, disks []clickhouse.Disk, chVersion int) error {
+	visited := map[string]struct{}{}
+	for {
+		if err := b.fixEmbeddedMetadataLocalBackup(ctx, backupName, backupMetadata, disks, chVersion); err != nil {
+			return err
+		}
+		visited[backupName] = struct{}{}
+		if backupMetadata.RequiredBackup == "" {
+			return nil
+		}
+		backupName = backupMetadata.RequiredBackup
+		if _, isVisited := visited[backupName]; isVisited {
+			return errors.Errorf("fixEmbeddedMetadataLocal: required backup %s is already in the chain", backupName)
+		}
+		backupMetadataBody, err := os.ReadFile(path.Join(b.EmbeddedBackupDataPath, backupName, "metadata.json"))
+		if err != nil {
+			return errors.Wrapf(err, "fixEmbeddedMetadataLocal: read metadata.json of required backup %s", backupName)
+		}
+		backupMetadata = metadata.BackupMetadata{}
+		if err = json.Unmarshal(backupMetadataBody, &backupMetadata); err != nil {
+			return errors.Wrapf(err, "fixEmbeddedMetadataLocal: unmarshal metadata.json of required backup %s", backupName)
+		}
+	}
+}
+
+func (b *Backuper) fixEmbeddedMetadataLocalBackup(ctx context.Context, backupName string, backupMetadata metadata.BackupMetadata, disks []clickhouse.Disk, chVersion int) error {
 	metadataPath := path.Join(b.EmbeddedBackupDataPath, backupName, b.embeddedClusterPrefix, "metadata")
 	if _, statErr := os.Stat(metadataPath); os.IsNotExist(statErr) {
 		log.Debug().Msgf("fixEmbeddedMetadataLocal: %s not found, skip", metadataPath)
@@ -2032,6 +2060,11 @@ func (b *Backuper) fixEmbeddedMetadataLocal(ctx context.Context, backupName stri
 			if err = object_disk.WriteFileContent(ctx, b.ch, b.cfg, b.cfg.ClickHouse.EmbeddedBackupDisk, filePath, []byte(sqlQuery)); err != nil {
 				return errors.WithStack(err)
 			}
+		}
+		// the object is shared with the remote backup, which keeps the size before the rewrite in its copy of the
+		// metadata file, a backup downloaded after a previous restore has the fixed object with the stale size, and
+		// clickhouse-server reads only that many bytes, https://github.com/Altinity/clickhouse-backup/issues/1735
+		if sqlMetadataChanged || sqlMetadata.TotalSize != int64(len(sqlQuery)) {
 			sqlMetadata.TotalSize = int64(len(sqlQuery))
 			sqlMetadata.StorageObjects[0].ObjectSize = sqlMetadata.TotalSize
 			//after object_disk.ReadMetadataFile, path is relative, need make it absolute again https://github.com/Altinity/clickhouse-backup/issues/1290

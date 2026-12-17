@@ -127,12 +127,70 @@ func (b *Backuper) updateEmbeddedRemoteManifest(ctx context.Context, backupName 
 		return nil
 	}
 	log.Info().Msgf("update size and checksum of %d metadata files in %s", len(changed), manifestPath)
-	return b.rewriteEmbeddedManifest(ctx, manifestPath, changed, nil)
+	if err = b.rewriteEmbeddedManifest(ctx, manifestPath, changed, nil); err != nil {
+		return err
+	}
+	// incremental backups keep size and checksum of unchanged files as a reference to the base backup,
+	// RESTORE looks the reference up in the base .backup, https://github.com/Altinity/clickhouse-backup/issues/1735
+	basePairs := make(map[embeddedManifestFile]embeddedManifestFile, len(changed))
+	for dataFile, newFile := range changed {
+		basePairs[sqlFiles[dataFile]] = newFile
+	}
+	return b.updateDependentEmbeddedManifests(ctx, objectDiskPath, backupName, basePairs)
+}
+
+// updateDependentEmbeddedManifests replaces the references to the rewritten files of backupName in the .backup
+// manifest of every remote backup which requires backupName directly or transitively, an entry which is read
+// completely from the base keeps the same size and checksum on every level of the chain
+func (b *Backuper) updateDependentEmbeddedManifests(ctx context.Context, objectDiskPath, backupName string, basePairs map[embeddedManifestFile]embeddedManifestFile) error {
+	backupList, err := b.dst.BackupList(ctx, true, "")
+	if err != nil {
+		return errors.Wrap(err, "BackupList")
+	}
+	links := remoteBackupsChainLinks(backupList)
+	visited := map[string]struct{}{backupName: {}}
+	queue := findDependentBackups(backupName, links)
+	for len(queue) > 0 {
+		dependentBackup := queue[0]
+		queue = queue[1:]
+		if _, isVisited := visited[dependentBackup]; isVisited {
+			continue
+		}
+		visited[dependentBackup] = struct{}{}
+		manifestPath := path.Join(objectDiskPath, dependentBackup, embeddedManifestFileName)
+		matched := 0
+		processFile := func(tokens []xml.Token) error {
+			isMatched, processErr := processDependentEmbeddedManifestFile(tokens, basePairs)
+			if isMatched {
+				matched++
+			}
+			return processErr
+		}
+		if err = b.streamEmbeddedManifest(ctx, manifestPath, false, processFile); err != nil {
+			return err
+		}
+		if matched > 0 {
+			log.Info().Str("required_backup", backupName).Msgf("update size and checksum of %d base backup references in %s", matched, manifestPath)
+			if err = b.streamEmbeddedManifest(ctx, manifestPath, true, processFile); err != nil {
+				return err
+			}
+		}
+		queue = append(queue, findDependentBackups(dependentBackup, links)...)
+	}
+	return nil
 }
 
 // rewriteEmbeddedManifest streams the manifest, calls onFile for every file with non-zero size which data isn't
 // in the base backup, when changed isn't empty uploads the manifest with replaced <size> and <checksum>
 func (b *Backuper) rewriteEmbeddedManifest(ctx context.Context, manifestPath string, changed map[string]embeddedManifestFile, onFile func(dataFile string, f embeddedManifestFile)) error {
+	return b.streamEmbeddedManifest(ctx, manifestPath, len(changed) > 0, func(tokens []xml.Token) error {
+		return processEmbeddedManifestFile(tokens, changed, onFile)
+	})
+}
+
+// streamEmbeddedManifest calls processFile for every <file> of the manifest, when upload is true uploads the
+// manifest with the tokens modified by processFile
+func (b *Backuper) streamEmbeddedManifest(ctx context.Context, manifestPath string, upload bool, processFile func(tokens []xml.Token) error) error {
 	reader, err := b.dst.GetFileReaderAbsolute(ctx, manifestPath)
 	if err != nil {
 		return errors.Wrapf(err, "GetFileReaderAbsolute %s", manifestPath)
@@ -142,12 +200,12 @@ func (b *Backuper) rewriteEmbeddedManifest(ctx context.Context, manifestPath str
 			log.Warn().Msgf("can't close %s: %v", manifestPath, closeErr)
 		}
 	}()
-	if len(changed) == 0 {
-		return errors.Wrapf(processEmbeddedManifest(reader, io.Discard, nil, onFile), "parse %s", manifestPath)
+	if !upload {
+		return errors.Wrapf(processEmbeddedManifestTokens(reader, io.Discard, processFile), "parse %s", manifestPath)
 	}
 	pipeReader, pipeWriter := io.Pipe()
 	go func() {
-		pipeWriter.CloseWithError(processEmbeddedManifest(reader, pipeWriter, changed, onFile))
+		pipeWriter.CloseWithError(processEmbeddedManifestTokens(reader, pipeWriter, processFile))
 	}()
 	if err = b.dst.PutFileAbsolute(ctx, manifestPath, pipeReader, 0); err != nil {
 		_ = pipeReader.CloseWithError(err)
@@ -156,9 +214,17 @@ func (b *Backuper) rewriteEmbeddedManifest(ctx context.Context, manifestPath str
 	return nil
 }
 
-// processEmbeddedManifest copies XML tokens from in to out, every <file> element is buffered until </file> because
-// <data_file> goes after <size> and <checksum>
+// processEmbeddedManifest replaces <size> and <checksum> of changed files, calls onFile for every file which data
+// isn't in the base backup
 func processEmbeddedManifest(in io.Reader, out io.Writer, changed map[string]embeddedManifestFile, onFile func(dataFile string, f embeddedManifestFile)) error {
+	return processEmbeddedManifestTokens(in, out, func(tokens []xml.Token) error {
+		return processEmbeddedManifestFile(tokens, changed, onFile)
+	})
+}
+
+// processEmbeddedManifestTokens copies XML tokens from in to out, every <file> element is buffered until </file>
+// because <data_file> goes after <size> and <checksum>
+func processEmbeddedManifestTokens(in io.Reader, out io.Writer, processFile func(tokens []xml.Token) error) error {
 	decoder := xml.NewDecoder(in)
 	encoder := xml.NewEncoder(out)
 	var fileTokens []xml.Token
@@ -185,7 +251,7 @@ func processEmbeddedManifest(in io.Reader, out io.Writer, changed map[string]emb
 		fileTokens = append(fileTokens, token)
 		if end, isEnd := token.(xml.EndElement); isEnd && end.Name.Local == "file" {
 			inFile = false
-			if err = processEmbeddedManifestFile(fileTokens, changed, onFile); err != nil {
+			if err = processFile(fileTokens); err != nil {
 				return err
 			}
 			for _, t := range fileTokens {
@@ -198,8 +264,8 @@ func processEmbeddedManifest(in io.Reader, out io.Writer, changed map[string]emb
 	return errors.WithStack(encoder.Flush())
 }
 
-// processEmbeddedManifestFile reads the fields of one <file> and replaces <size> and <checksum> in place
-func processEmbeddedManifestFile(tokens []xml.Token, changed map[string]embeddedManifestFile, onFile func(dataFile string, f embeddedManifestFile)) error {
+// embeddedManifestFileFields returns values of the fields of one <file> and indexes of their CharData tokens
+func embeddedManifestFileFields(tokens []xml.Token) (map[string]string, map[string]int) {
 	fields := map[string]string{}
 	fieldIdx := map[string]int{}
 	element := ""
@@ -216,6 +282,12 @@ func processEmbeddedManifestFile(tokens []xml.Token, changed map[string]embedded
 			}
 		}
 	}
+	return fields, fieldIdx
+}
+
+// processEmbeddedManifestFile reads the fields of one <file> and replaces <size> and <checksum> in place
+func processEmbeddedManifestFile(tokens []xml.Token, changed map[string]embeddedManifestFile, onFile func(dataFile string, f embeddedManifestFile)) error {
+	fields, fieldIdx := embeddedManifestFileFields(tokens)
 	name, size, checksum := fields["name"], strings.TrimSpace(fields["size"]), strings.TrimSpace(fields["checksum"])
 	if name == "" || size == "" || size == "0" || fields["use_base"] == "true" || fields["base_size"] != "" {
 		return nil
@@ -239,4 +311,33 @@ func processEmbeddedManifestFile(tokens []xml.Token, changed map[string]embedded
 	tokens[sizeIdx] = xml.CharData(newFile.size)
 	tokens[checksumIdx] = xml.CharData(newFile.checksum)
 	return nil
+}
+
+// processDependentEmbeddedManifestFile replaces <size> and <checksum> of one <file> of an incremental backup which
+// is read completely from the base backup and references a rewritten file, basePairs maps old size and checksum to
+// new ones; ClickHouse omits <base_size> and <base_checksum> when they are equal to <size> and <checksum>
+func processDependentEmbeddedManifestFile(tokens []xml.Token, basePairs map[embeddedManifestFile]embeddedManifestFile) (bool, error) {
+	fields, fieldIdx := embeddedManifestFileFields(tokens)
+	if strings.TrimSpace(fields["use_base"]) != "true" {
+		return false, nil
+	}
+	name := fields["name"]
+	if baseSize := strings.TrimSpace(fields["base_size"]); baseSize != "" {
+		if _, isChanged := basePairs[embeddedManifestFile{size: baseSize, checksum: strings.TrimSpace(fields["base_checksum"])}]; isChanged {
+			return false, errors.Errorf("<file> %s in .backup reads only the beginning of its data from the base backup, can't update the reference to the rewritten file", name)
+		}
+		return false, nil
+	}
+	newFile, isChanged := basePairs[embeddedManifestFile{size: strings.TrimSpace(fields["size"]), checksum: strings.TrimSpace(fields["checksum"])}]
+	if !isChanged {
+		return false, nil
+	}
+	sizeIdx, sizeOk := fieldIdx["size"]
+	checksumIdx, checksumOk := fieldIdx["checksum"]
+	if !sizeOk || !checksumOk {
+		return false, errors.Errorf("<file> %s in .backup doesn't contain <size> or <checksum>", name)
+	}
+	tokens[sizeIdx] = xml.CharData(newFile.size)
+	tokens[checksumIdx] = xml.CharData(newFile.checksum)
+	return true, nil
 }
