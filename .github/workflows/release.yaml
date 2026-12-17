@@ -5,10 +5,18 @@ on:
     tags:
       - v*.*.*
 
+permissions:
+  contents: read
+
 jobs:
   release:
     name: Release
     runs-on: ubuntu-latest
+    permissions:
+      # softprops/action-gh-release creates the draft release and uploads the packages
+      contents: write
+      # docker login to ghcr.io with GITHUB_TOKEN and image push
+      packages: write
     strategy:
       matrix:
         golang-version:
@@ -17,6 +25,8 @@ jobs:
     steps:
       - name: Checkout project
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Setup golang
         id: setup-go

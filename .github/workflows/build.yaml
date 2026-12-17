@@ -13,6 +13,9 @@ on:
     paths-ignore:
       - "**.md"
 
+permissions:
+  contents: read
+
 jobs:
   build:
     name: Build
@@ -24,6 +27,8 @@ jobs:
     steps:
       - name: Checkout project
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Setup golang
         id: setup-go
@@ -97,6 +102,8 @@ jobs:
     steps:
       - name: Checkout project
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Setup golang
         uses: actions/setup-go@v6
@@ -129,6 +136,8 @@ jobs:
     steps:
       - name: Checkout project
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Setup golang
         id: setup-go
@@ -230,6 +239,8 @@ jobs:
     steps:
       - name: Checkout project
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Setup golang
         id: setup-go
@@ -341,6 +352,8 @@ jobs:
     steps:
       - name: Checkout project
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Setup golang
         id: setup-go
@@ -478,9 +491,15 @@ jobs:
       - testflows_fips
     name: Docker
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # docker login to ghcr.io with GITHUB_TOKEN and image push
+      packages: write
     steps:
       - name: Checkout project
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Setup golang
         id: setup-go
