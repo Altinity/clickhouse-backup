@@ -24,13 +24,13 @@ jobs:
 
     steps:
       - name: Checkout project
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
 
       - name: Setup golang
         id: setup-go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v6.5.0
         with:
           go-version: '^${{ matrix.golang-version }}'
 
@@ -107,7 +107,7 @@ jobs:
 
       - name: Create release
         id: create_release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@v3.0.6
         if: startsWith(github.ref, 'refs/tags/')
         with:
           tag_name: v${{ steps.docker_tag.outputs.docker_tag }}
@@ -130,9 +130,9 @@ jobs:
             ${{ steps.make_packages.outputs.tgz_darwin_arm64_fips }}
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
+        uses: docker/setup-qemu-action@v4.4.0
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@v4.4.1
 
       - name: Verify FIPS 140-3 compatibility before push
         run: |

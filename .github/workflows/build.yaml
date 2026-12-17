@@ -26,13 +26,13 @@ jobs:
           - "1.27"
     steps:
       - name: Checkout project
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
 
       - name: Setup golang
         id: setup-go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v6.5.0
         with:
           go-version: '^${{ matrix.golang-version }}'
 
@@ -60,7 +60,7 @@ jobs:
           make build-race build-race-fips config test
 
       - name: Report unittest coverage
-        uses: coverallsapp/github-action@v2
+        uses: coverallsapp/github-action@v2.3.8
         with:
           fail-on-error: false
           file: _coverage_/coverage.out
@@ -74,7 +74,7 @@ jobs:
         with:
           VAULT_PASSWORD: ${{ secrets.VAULT_PASSWORD }}
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: build-artifacts
           path: |
@@ -85,7 +85,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: build-test-artifacts
           path: |
@@ -101,12 +101,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout project
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
 
       - name: Setup golang
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v6.5.0
         with:
           go-version: '^1.27'
 
@@ -135,17 +135,17 @@ jobs:
           - '26.8'
     steps:
       - name: Checkout project
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
 
       - name: Setup golang
         id: setup-go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v6.5.0
         with:
           go-version: '^${{ matrix.golang-version }}'
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v7.0.0
         with:
           name: build-test-artifacts
           path: ./clickhouse-backup/
@@ -157,7 +157,7 @@ jobs:
           python3 -m venv ~/venv/qa
 
       - name: Cache python
-        uses: actions/cache@v5
+        uses: actions/cache@v5.1.0
         id: cache-python
         with:
           path: ~/venv/qa
@@ -195,7 +195,7 @@ jobs:
           source ~/venv/qa/bin/activate
           ./test/testflows/run.sh
       - name: Report testflows coverage
-        uses: coverallsapp/github-action@v2
+        uses: coverallsapp/github-action@v2.3.8
         with:
           fail-on-error: false
           base-path: ./
@@ -214,7 +214,7 @@ jobs:
           fi
       - name: Upload testflows logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: testflows-logs-and-reports-${{ matrix.clickhouse }}-${{ github.run_id }}
           path: |
@@ -238,17 +238,17 @@ jobs:
           - "fips"
     steps:
       - name: Checkout project
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
 
       - name: Setup golang
         id: setup-go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v6.5.0
         with:
           go-version: '^${{ matrix.golang-version }}'
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v7.0.0
         with:
           name: build-test-artifacts
           path: ./clickhouse-backup/
@@ -260,7 +260,7 @@ jobs:
           python3 -m venv ~/venv/qa
 
       - name: Cache python
-        uses: actions/cache@v5
+        uses: actions/cache@v5.1.0
         id: cache-python
         with:
           path: ~/venv/qa
@@ -293,7 +293,7 @@ jobs:
           export CLICKHOUSE_TESTS_DIR=$(pwd)/test/testflows/clickhouse_backup
           ./test/testflows/run.sh
       - name: Report FIPS testflows coverage
-        uses: coverallsapp/github-action@v2
+        uses: coverallsapp/github-action@v2.3.8
         with:
           fail-on-error: false
           base-path: ./
@@ -312,7 +312,7 @@ jobs:
           fi
       - name: Upload FIPS testflows logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: fips-testflows-logs-and-reports-${{ github.run_id }}
           path: |
@@ -351,13 +351,13 @@ jobs:
           - '26.8'
     steps:
       - name: Checkout project
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
 
       - name: Setup golang
         id: setup-go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v6.5.0
         with:
           go-version: '^${{ matrix.golang-version }}'
 
@@ -370,7 +370,7 @@ jobs:
 #            ~/.cache/go-build
 #          key: clickhouse-backup-golang-${{ matrix.golang-version }}-${{ hashFiles('go.mod', '.github/workflows/*.yaml') }}
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v7.0.0
         with:
           name: build-test-artifacts
           path: ./clickhouse-backup/
@@ -462,7 +462,7 @@ jobs:
           ls -la test/integration/_coverage_ 
           go tool covdata textfmt -i test/integration/_coverage_/ -o test/integration/_coverage_/coverage.out
       - name: Report integration coverage
-        uses: coverallsapp/github-action@v2
+        uses: coverallsapp/github-action@v2.3.8
         with:
           fail-on-error: false
           base-path: ./
@@ -479,7 +479,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
         - name: Coveralls Finished
-          uses: coverallsapp/github-action@v2
+          uses: coverallsapp/github-action@v2.3.8
           with:
             fail-on-error: false
             base-path: ./
@@ -497,17 +497,17 @@ jobs:
       packages: write
     steps:
       - name: Checkout project
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
 
       - name: Setup golang
         id: setup-go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v6.5.0
         with:
           go-version: '^1.26'
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v7.0.0
         with:
           name: build-artifacts
           path: ./build/linux/
@@ -520,9 +520,9 @@ jobs:
           echo "docker_tag=${DOCKER_TAG:-dev}" >> $GITHUB_OUTPUT
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
+        uses: docker/setup-qemu-action@v4.4.0
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@v4.4.1
 
       - name: Verify FIPS 140-3 compatibility before push
         run: |
