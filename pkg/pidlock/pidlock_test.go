@@ -170,3 +170,11 @@ func TestIsRunning(t *testing.T) {
 	require.NoError(t, os.WriteFile(pidPath(backupName), []byte("garbage"), 0644))
 	require.False(t, IsRunning(backupName), "invalid pid file")
 }
+
+// a raw backup name from /backup/actions or the CLI reaches the pid file path before any other sanitizing,
+// it shall never write or remove a file outside os.TempDir()
+func TestPidPathStaysInTempDir(t *testing.T) {
+	for _, backupName := range []string{"x/../../var/lib/clickhouse/victim", "x\\..\\..\\victim", "./.", "../victim"} {
+		require.Equal(t, path.Clean(os.TempDir()), path.Dir(pidPath(backupName)), backupName)
+	}
+}

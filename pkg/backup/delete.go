@@ -198,7 +198,7 @@ func (b *Backuper) localBackupEmbeddedCluster(ctx context.Context, backupName st
 		return "", errors.Wrap(err, "b.GetLocalBackups")
 	}
 	for _, localBackup := range localBackups {
-		if localBackup.BackupName == utils.CleanBackupNameRE.ReplaceAllString(backupName, "") {
+		if localBackup.BackupName == utils.CleanBackupName(backupName) {
 			return localBackup.EmbeddedCluster(), nil
 		}
 	}
@@ -275,7 +275,7 @@ func (b *Backuper) RemoveOldBackupsLocal(ctx context.Context, keepLastBackup boo
 func (b *Backuper) RemoveBackupLocal(ctx context.Context, backupName string, disks []clickhouse.Disk, force bool) error {
 	var err error
 	start := time.Now()
-	backupName = utils.CleanBackupNameRE.ReplaceAllString(backupName, "")
+	backupName = utils.CleanBackupName(backupName)
 	if err = b.ch.Connect(); err != nil {
 		return errors.Wrap(err, "can't connect to clickhouse")
 	}
@@ -536,7 +536,7 @@ func (b *Backuper) skipIfTheSameRemoteBackupPresent(ctx context.Context, backupN
 // rebased first (so the chain stays restorable), otherwise the backup is kept and an error is returned unless force is set,
 // see https://github.com/Altinity/clickhouse-backup/issues/1493
 func (b *Backuper) RemoveBackupRemote(ctx context.Context, backupName string, force bool) error {
-	backupName = utils.CleanBackupNameRE.ReplaceAllString(backupName, "")
+	backupName = utils.CleanBackupName(backupName)
 	if backupName == "" {
 		return errors.New("backup name is empty, refuse to delete the whole remote path")
 	}

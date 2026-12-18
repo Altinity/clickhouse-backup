@@ -414,6 +414,10 @@ func (api *APIServer) actions(w http.ResponseWriter, r *http.Request) {
 		}
 		row.Command = config.MaskEnvOverrideCommand(row.Command)
 		log.Info().Str("version", api.clickhouseBackupVersion).Msgf("/backup/actions call: %s", row.Command)
+		if hasActionsConfigFlag(args) {
+			api.writeError(w, http.StatusBadRequest, row.Command, errors.New("--config is not allowed in /backup/actions, commands always use the config file of the API server"))
+			return
+		}
 		command := args[0]
 		switch command {
 		// watch command can't be run via cli app.Run, need parsing args
@@ -471,6 +475,19 @@ func (api *APIServer) actions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	api.sendJSONEachRow(w, http.StatusOK, actionsResults)
+}
+
+// hasActionsConfigFlag detects the persistent `--config`/`-c` flag in a /backup/actions command,
+// another config file replaces the API server one, and a missing or empty file also turns
+// general->disable_environment_override off, so `--env` could set any *_COMMAND option
+func hasActionsConfigFlag(args []string) bool {
+	for _, arg := range args {
+		name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		if strings.HasPrefix(arg, "-") && (name == "config" || name == "c") {
+			return true
+		}
+	}
+	return false
 }
 
 func (api *APIServer) actionsDeleteHandler(row status.ActionRow, args []string, actionsResults []actionsResultsRow) ([]actionsResultsRow, error) {
@@ -1208,7 +1225,7 @@ func (api *APIServer) httpCreateHandler(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if name, exist := query["name"]; exist {
-		backupName = utils.CleanBackupNameRE.ReplaceAllString(name[0], "")
+		backupName = utils.CleanBackupName(name[0])
 		fullCommand = fmt.Sprintf("%s %s", fullCommand, backupName)
 	}
 
@@ -1372,7 +1389,7 @@ func (api *APIServer) httpCreateRemoteHandler(w http.ResponseWriter, r *http.Req
 		fullCommand += " --dry-run"
 	}
 	if name, exist := query["name"]; exist {
-		backupName = utils.CleanBackupNameRE.ReplaceAllString(name[0], "")
+		backupName = utils.CleanBackupName(name[0])
 		fullCommand = fmt.Sprintf("%s %s", fullCommand, backupName)
 	}
 
@@ -1664,7 +1681,7 @@ func (api *APIServer) httpUploadHandler(w http.ResponseWriter, r *http.Request) 
 	deleteSource := false
 	diffFrom := ""
 	diffFromRemote := ""
-	name := utils.CleanBackupNameRE.ReplaceAllString(vars["name"], "")
+	name := utils.CleanBackupName(vars["name"])
 	tablePattern := ""
 	partitionsToBackup := make([]string, 0)
 	skipProjections := make([]string, 0)
@@ -1804,7 +1821,7 @@ func (api *APIServer) httpRebaseHandler(w http.ResponseWriter, r *http.Request) 
 	}
 	vars := mux.Vars(r)
 	query := r.URL.Query()
-	name := utils.CleanBackupNameRE.ReplaceAllString(vars["name"], "")
+	name := utils.CleanBackupName(vars["name"])
 	fullCommand := fmt.Sprint("rebase ", name)
 	operationId, _ := uuid.NewUUID()
 
@@ -1857,7 +1874,7 @@ func (api *APIServer) httpRebalanceHandler(w http.ResponseWriter, r *http.Reques
 	}
 	vars := mux.Vars(r)
 	query := r.URL.Query()
-	name := utils.CleanBackupNameRE.ReplaceAllString(vars["name"], "")
+	name := utils.CleanBackupName(vars["name"])
 	tablePattern := ""
 	dryRun := false
 	fullCommand := fmt.Sprint("rebalance ", name)
@@ -2251,7 +2268,7 @@ func (api *APIServer) httpRestoreHandler(w http.ResponseWriter, r *http.Request)
 		fullCommand += " --dry-run"
 	}
 
-	name := utils.CleanBackupNameRE.ReplaceAllString(vars["name"], "")
+	name := utils.CleanBackupName(vars["name"])
 	fullCommand += fmt.Sprintf(" %s", name)
 
 	callback, err := parseCallback(query, cfg.General.CallbackURL, cfg.General.CallbackTimeoutDuration)
@@ -2568,7 +2585,7 @@ func (api *APIServer) httpRestoreRemoteHandler(w http.ResponseWriter, r *http.Re
 		fullCommand += " --dry-run"
 	}
 
-	name := utils.CleanBackupNameRE.ReplaceAllString(vars["name"], "")
+	name := utils.CleanBackupName(vars["name"])
 	fullCommand += fmt.Sprintf(" %s", name)
 
 	callback, err := parseCallback(query, cfg.General.CallbackURL, cfg.General.CallbackTimeoutDuration)

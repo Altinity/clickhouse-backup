@@ -76,7 +76,7 @@ func (b *Backuper) CreateBackup(backupName, diffFromRemote, tablePattern string,
 	if backupName == "" {
 		backupName = NewBackupName()
 	}
-	backupName = utils.CleanBackupNameRE.ReplaceAllString(backupName, "")
+	backupName = utils.CleanBackupName(backupName)
 
 	if err := b.ch.Connect(); err != nil {
 		return errors.Wrap(err, "can't connect to clickhouse")

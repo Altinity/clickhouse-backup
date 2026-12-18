@@ -50,7 +50,7 @@ func (b *Backuper) Upload(backupName string, deleteSource bool, diffFrom, diffFr
 	defer cancel()
 
 	startUpload := time.Now()
-	backupName = utils.CleanBackupNameRE.ReplaceAllString(backupName, "")
+	backupName = utils.CleanBackupName(backupName)
 
 	if err = b.ch.Connect(); err != nil {
 		return errors.Wrap(err, "can't connect to clickhouse")

@@ -109,7 +109,7 @@ func (b *Backuper) Download(backupName string, tablePattern string, partitions [
 		return errors.Wrap(err, "GetContextWithCancel")
 	}
 	defer cancel()
-	backupName = utils.CleanBackupNameRE.ReplaceAllString(backupName, "")
+	backupName = utils.CleanBackupName(backupName)
 
 	if err := b.ch.Connect(); err != nil {
 		return errors.Wrap(err, "can't connect to clickhouse")

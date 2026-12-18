@@ -2,6 +2,7 @@ package pidlock
 
 import (
 	"fmt"
+	"github.com/Altinity/clickhouse-backup/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
 	"github.com/shirou/gopsutil/v3/process"
 	"os"
@@ -12,8 +13,10 @@ import (
 	"time"
 )
 
+// pidPath gets the raw backup name from the CLI or /backup/actions, it is cleaned here, so a name like
+// `x/../../var/lib/clickhouse/file` can't write and remove a .pid file outside os.TempDir()
 func pidPath(backupName string) string {
-	return path.Join(os.TempDir(), fmt.Sprintf("clickhouse-backup.%s.pid", backupName))
+	return path.Join(os.TempDir(), fmt.Sprintf("clickhouse-backup.%s.pid", utils.CleanBackupName(backupName)))
 }
 
 // runningProcess returns the pid, command and start time recorded in the pid file of backupName

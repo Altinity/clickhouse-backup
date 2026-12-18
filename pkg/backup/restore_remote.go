@@ -169,7 +169,7 @@ func (b *Backuper) restoreFromRemoteStreaming(backupName, tablePattern string, d
 	ctx, cancel = context.WithCancel(ctx)
 	defer cancel()
 	start := time.Now()
-	backupName = utils.CleanBackupNameRE.ReplaceAllString(backupName, "")
+	backupName = utils.CleanBackupName(backupName)
 
 	if err := b.prepareRestoreMapping(databaseMapping, "database"); err != nil {
 		return pkgerrors.Wrap(err, "prepareRestoreMapping database")

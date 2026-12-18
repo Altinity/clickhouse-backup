@@ -65,7 +65,7 @@ type rebalanceDisksInfo struct {
 // policy) moves only to a strictly roomier disk, a part on an invalid disk must move or the command fails;
 // parts on object disks are skipped, metadata in table.json / metadata.json is rewritten accordingly
 func (b *Backuper) Rebalance(backupName string, tablePattern string, dryRun bool, commandId int) error {
-	backupName = utils.CleanBackupNameRE.ReplaceAllString(backupName, "")
+	backupName = utils.CleanBackupName(backupName)
 	if backupName == "" {
 		return errors.New("backup name must be defined")
 	}

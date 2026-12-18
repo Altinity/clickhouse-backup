@@ -65,7 +65,7 @@ func (b *Backuper) Restore(backupName, tablePattern string, databaseMapping, tab
 	ctx, cancel = context.WithCancel(ctx)
 	defer cancel()
 	startRestore := time.Now()
-	backupName = utils.CleanBackupNameRE.ReplaceAllString(backupName, "")
+	backupName = utils.CleanBackupName(backupName)
 
 	if err := b.prepareRestoreMapping(databaseMapping, "database"); err != nil {
 		return errors.Wrap(err, "prepareRestoreMapping database")
