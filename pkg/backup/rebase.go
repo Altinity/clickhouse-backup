@@ -30,7 +30,7 @@ import (
 // Rebase - copy required parts from the required backups chain into backupName on remote storage
 // and remove the required_backup dependency, so backupName becomes a full backup
 func (b *Backuper) Rebase(backupName string, commandId int) error {
-	backupName = utils.CleanBackupNameRE.ReplaceAllString(backupName, "")
+	backupName = utils.CleanBackupName(backupName)
 	if backupName == "" {
 		return errors.New("backup name must be defined")
 	}

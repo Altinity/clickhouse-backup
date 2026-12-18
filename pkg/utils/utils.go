@@ -20,7 +20,18 @@ const (
 	year = 365 * day
 )
 
-var CleanBackupNameRE = regexp.MustCompile(`[\t\r\n ]+|\.{2,}|[\\/]+`)
+var cleanBackupNameRE = regexp.MustCompile(`[\t\r\n ]+|\.{2,}|[\\/]+`)
+
+// CleanBackupName removes whitespace, path separators and ".." from a backup name, the backup name is a path
+// component on local disks and remote storage, it shall never point outside the backup root.
+// The single pass regexp can glue "./." or ". ." into "..", so "." and ".." left after it are rejected as an empty name.
+func CleanBackupName(backupName string) string {
+	backupName = cleanBackupNameRE.ReplaceAllString(backupName, "")
+	if backupName == "." || backupName == ".." {
+		return ""
+	}
+	return backupName
+}
 
 // FormatBytes - Convert bytes to human-readable string
 func FormatBytes(i uint64) string {

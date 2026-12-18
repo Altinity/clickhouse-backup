@@ -95,7 +95,7 @@ func (b *Backuper) createToRemoteStreaming(ctx context.Context, backupName, diff
 		return pidCheckErr
 	}
 	startBackup := time.Now()
-	backupName = utils.CleanBackupNameRE.ReplaceAllString(backupName, "")
+	backupName = utils.CleanBackupName(backupName)
 
 	if err := b.ch.Connect(); err != nil {
 		return errors.Wrap(err, "can't connect to clickhouse")
