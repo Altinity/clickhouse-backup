@@ -21,20 +21,62 @@ import (
 var replicatedMergeTreeRE = regexp.MustCompile(`(?m)Replicated(MergeTree|ReplacingMergeTree|SummingMergeTree|AggregatingMergeTree|CollapsingMergeTree|VersionedCollapsingMergeTree|GraphiteMergeTree)\s*\(('[^']+'\s*,\s*'[^']+'(\s*,\s*|.*?)([^)]*)|)\)(.*)`)
 var uuidRE = regexp.MustCompile(`UUID '[^']+'`)
 
+func scanOuterParens(s string) (matchingOuter bool, balance int) {
+	depth := 0
+	closedBeforeEnd := false
+	var quoteChar rune
+	escaped := false
+	for i, ch := range s {
+		if quoteChar != 0 {
+			if !escaped && ch == '\\' {
+				escaped = true
+				continue
+			}
+			if !escaped && ch == quoteChar {
+				quoteChar = 0
+			}
+			escaped = false
+			continue
+		}
+		switch ch {
+		case '\'', '"', '`':
+			quoteChar = ch
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 && i < len(s)-1 {
+				closedBeforeEnd = true
+			}
+		}
+	}
+	matching := len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' && depth == 0 && quoteChar == 0 && !closedBeforeEnd
+	return matching, depth
+}
+
 func splitAndParsePartition(partition string) []interface{} {
-	values := strings.Split(partition, ",")
+	s := strings.TrimSpace(partition)
+	matching, balance := scanOuterParens(s)
+	if matching {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	} else if balance > 0 {
+		if after, ok := strings.CutPrefix(s, "("); ok {
+			s = strings.TrimSpace(after)
+		}
+	} else if balance < 0 {
+		if before, ok := strings.CutSuffix(s, ")"); ok {
+			s = strings.TrimSpace(before)
+		}
+	}
+	if s == "" {
+		return []interface{}{""}
+	}
+	values := splitPartitionTuple(s)
 	parsedValues := make([]interface{}, len(values))
 	for i, v := range values {
 		v = strings.TrimSpace(v)
-		if after, ok := strings.CutPrefix(v, "("); ok {
-			v = after
-		}
-		if before, ok := strings.CutSuffix(v, ")"); ok {
-			v = before
-		}
-		v = strings.TrimSpace(v)
-		if strings.HasPrefix(v, "'") && strings.HasSuffix(v, "'") {
-			v = strings.TrimSuffix(strings.TrimPrefix(v, "'"), "'")
+		if len(v) >= 2 && strings.HasPrefix(v, "'") && strings.HasSuffix(v, "'") {
+			v = v[1 : len(v)-1]
 		}
 		if intVal, err := strconv.ParseInt(v, 10, 64); err == nil {
 			parsedValues[i] = intVal
@@ -58,7 +100,7 @@ var FieldsNamesRE = regexp.MustCompile("(?i)\\w+|`[^`]+`\\.`[^`]+`|\"[^\"]+\"")
 func extractPartitionComponents(partitionExpr string) []string {
 	partitionExpr = strings.TrimSpace(partitionExpr)
 	log.Debug().Msgf("extractPartitionComponents(partitionExpr=%s)", partitionExpr)
-	if strings.HasPrefix(partitionExpr, "(") && strings.HasSuffix(partitionExpr, ")") {
+	if matching, _ := scanOuterParens(partitionExpr); matching {
 		inner := strings.TrimSpace(partitionExpr[1 : len(partitionExpr)-1])
 		return splitPartitionTuple(inner)
 	}
@@ -69,31 +111,35 @@ func splitPartitionTuple(s string) []string {
 	var components []string
 	var current strings.Builder
 	depth := 0
-	inQuote := false
 	var quoteChar rune
+	escaped := false
 
 	for _, ch := range s {
-		switch ch {
-		case '\'', '"':
-			if !inQuote {
-				inQuote = true
-				quoteChar = ch
-			} else if ch == quoteChar {
-				inQuote = false
+		if quoteChar != 0 {
+			if !escaped && ch == '\\' {
+				escaped = true
+				current.WriteRune(ch)
+				continue
 			}
+			if !escaped && ch == quoteChar {
+				quoteChar = 0
+			}
+			escaped = false
+			current.WriteRune(ch)
+			continue
+		}
+		switch ch {
+		case '\'', '"', '`':
+			quoteChar = ch
 			current.WriteRune(ch)
 		case '(':
-			if !inQuote {
-				depth++
-			}
+			depth++
 			current.WriteRune(ch)
 		case ')':
-			if !inQuote {
-				depth--
-			}
+			depth--
 			current.WriteRune(ch)
 		case ',':
-			if !inQuote && depth == 0 {
+			if depth == 0 {
 				// Top-level comma, split here
 				components = append(components, strings.TrimSpace(current.String()))
 				current.Reset()
