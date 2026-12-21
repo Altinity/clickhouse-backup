@@ -585,6 +585,48 @@ func TestMakePartHardlinksReplaceFails(t *testing.T) {
 	assert.Contains(t, err.Error(), "replace stale hardlink")
 }
 
+// a concurrent download of the same required part by another process replaces the files of the shared required
+// backup directory by rename, os.Link of the inode Walk looked up returns ENOENT although the path exists
+func TestMakePartHardlinksSourceReplacedConcurrently(t *testing.T) {
+	backuper := &Backuper{}
+	root := t.TempDir()
+	exists := path.Join(root, "full", "1_1_1_0")
+	require.NoError(t, os.MkdirAll(exists, 0o750))
+	fileNames := []string{"checksums.txt", "columns.txt", "count.txt", "data.bin", "data.mrk3", "primary.idx"}
+	for _, name := range fileNames {
+		require.NoError(t, os.WriteFile(path.Join(exists, name), []byte(name), 0o640))
+	}
+	stop := make(chan struct{})
+	replacerDone := make(chan error, 1)
+	go func() {
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				replacerDone <- nil
+				return
+			default:
+			}
+			name := fileNames[i%len(fileNames)]
+			tmp := path.Join(root, "full", name+".tmp")
+			if err := os.WriteFile(tmp, []byte(name), 0o640); err != nil {
+				replacerDone <- err
+				return
+			}
+			if err := os.Rename(tmp, path.Join(exists, name)); err != nil {
+				replacerDone <- err
+				return
+			}
+		}
+	}()
+	var linkErr error
+	for i := 0; i < 2000 && linkErr == nil; i++ {
+		linkErr = backuper.makePartHardlinks(exists, path.Join(root, fmt.Sprintf("inc%d", i), "1_1_1_0"))
+	}
+	close(stop)
+	require.NoError(t, <-replacerDone)
+	require.NoError(t, linkErr)
+}
+
 func TestSkipMissingPartNoSuchUpload(t *testing.T) {
 	for _, allowMissing := range []bool{false, true} {
 		for _, code := range []string{"NoSuchKey", "NoSuchUpload"} {

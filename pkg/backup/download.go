@@ -2412,7 +2412,16 @@ func (b *Backuper) makePartHardlinks(exists, new string) error {
 			return nil
 		}
 
-		if err = os.Link(existsF, newF); err != nil {
+		err = os.Link(existsF, newF)
+		// a concurrent download of the same required part by another process replaces existsF by rename, link of the
+		// replaced inode returns ENOENT although existsF exists, link the new inode instead
+		for attempt := 0; attempt < 10 && os.IsNotExist(err); attempt++ {
+			if _, statErr := os.Stat(existsF); statErr != nil {
+				break
+			}
+			err = os.Link(existsF, newF)
+		}
+		if err != nil {
 			existsFInfo, existsStatErr := os.Stat(existsF)
 			newFInfo, newStatErr := os.Stat(newF)
 			if existsStatErr != nil || newStatErr != nil {
