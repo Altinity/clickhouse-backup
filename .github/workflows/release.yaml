@@ -24,13 +24,13 @@ jobs:
 
     steps:
       - name: Checkout project
-        uses: actions/checkout@v6.1.0
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
       - name: Setup golang
         id: setup-go
-        uses: actions/setup-go@v6.5.0
+        uses: actions/setup-go@v7.1.0
         with:
           go-version: '^${{ matrix.golang-version }}'
 
