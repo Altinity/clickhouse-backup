@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Altinity/clickhouse-backup/v2/pkg/clickhouse"
 	"github.com/Altinity/clickhouse-backup/v2/pkg/common"
@@ -54,9 +55,139 @@ func scanOuterParens(s string) (matchingOuter bool, balance int) {
 	return matching, depth
 }
 
+func scanPartitionValueOuterParens(s string) (matchingOuter bool, balance int) {
+	depth := 0
+	closedBeforeEnd := false
+	inQuote := false
+	escaped := false
+	tokenStart := true
+
+	for i := 0; i < len(s); {
+		ch, size := utf8.DecodeRuneInString(s[i:])
+		next := i + size
+		if inQuote {
+			if !escaped && ch == '\\' {
+				escaped = true
+				i = next
+				continue
+			}
+			if !escaped && ch == '\'' {
+				if next < len(s) && s[next] == '\'' {
+					i = next + 1
+					continue
+				}
+				inQuote = false
+				tokenStart = false
+			}
+			escaped = false
+			i = next
+			continue
+		}
+		switch ch {
+		case '\'':
+			if tokenStart {
+				inQuote = true
+			}
+			tokenStart = false
+		case '(':
+			depth++
+			tokenStart = true
+		case ')':
+			depth--
+			tokenStart = false
+			if depth == 0 && next < len(s) {
+				closedBeforeEnd = true
+			}
+		case ',':
+			tokenStart = true
+		case ' ', '\t', '\n', '\r':
+			// Keep tokenStart unchanged across leading whitespace.
+		default:
+			tokenStart = false
+		}
+		i = next
+	}
+	matching := len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' && depth == 0 && !inQuote && !closedBeforeEnd
+	return matching, depth
+}
+
+func splitPartitionValues(s string) []string {
+	var components []string
+	var current strings.Builder
+	depth := 0
+	inQuote := false
+	escaped := false
+	tokenStart := true
+	sawComma := false
+
+	for i := 0; i < len(s); {
+		ch, size := utf8.DecodeRuneInString(s[i:])
+		next := i + size
+		if inQuote {
+			if !escaped && ch == '\\' {
+				escaped = true
+				current.WriteRune(ch)
+				i = next
+				continue
+			}
+			if !escaped && ch == '\'' {
+				if next < len(s) && s[next] == '\'' {
+					current.WriteString("''")
+					i = next + 1
+					continue
+				}
+				inQuote = false
+				tokenStart = false
+			}
+			escaped = false
+			current.WriteRune(ch)
+			i = next
+			continue
+		}
+		switch ch {
+		case '\'':
+			if tokenStart {
+				inQuote = true
+			}
+			tokenStart = false
+			current.WriteRune(ch)
+		case '(':
+			depth++
+			tokenStart = true
+			current.WriteRune(ch)
+		case ')':
+			depth--
+			tokenStart = false
+			current.WriteRune(ch)
+		case ',':
+			if depth == 0 {
+				components = append(components, strings.TrimSpace(current.String()))
+				current.Reset()
+				sawComma = true
+				tokenStart = true
+			} else {
+				tokenStart = true
+				current.WriteRune(ch)
+			}
+		case ' ', '\t', '\n', '\r':
+			current.WriteRune(ch)
+		default:
+			tokenStart = false
+			current.WriteRune(ch)
+		}
+		i = next
+	}
+
+	if current.Len() > 0 || sawComma {
+		components = append(components, strings.TrimSpace(current.String()))
+	}
+
+	return components
+}
+
 func splitAndParsePartition(partition string) []interface{} {
 	s := strings.TrimSpace(partition)
-	matching, balance := scanOuterParens(s)
+	matching, balance := scanPartitionValueOuterParens(s)
 	if matching {
 		s = strings.TrimSpace(s[1 : len(s)-1])
 	} else if balance > 0 {
@@ -71,7 +202,7 @@ func splitAndParsePartition(partition string) []interface{} {
 	if s == "" {
 		return []interface{}{""}
 	}
-	values := splitPartitionTuple(s)
+	values := splitPartitionValues(s)
 	parsedValues := make([]interface{}, len(values))
 	for i, v := range values {
 		v = strings.TrimSpace(v)
