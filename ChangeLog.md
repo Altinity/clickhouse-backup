@@ -1,3 +1,7 @@
+# v2.8.6
+BUG FIXES
+- `--partitions` with a tuple which contains `:` and has no `db.table:` prefix, for example `(1,'2025-04-16 10:00:00')`, selects only matching partitions, previously the text before the first `:` was used as a table pattern, so `create`, `upload` and `download` took the whole table and `restore` restored nothing, both without an error
+
 # v2.8.5
 NEW FEATURES
 - add `clickhouse.apply_patches_before_freeze` (`CLICKHOUSE_APPLY_PATCHES_BEFORE_FREEZE`, default `false`), `ALTER TABLE ... FREEZE` and embedded `BACKUP` skip patch parts of lightweight `UPDATE` / `DELETE` with `lightweight_delete_mode='lightweight_update'`, so `restore` silently brought back deleted rows and old values; when enabled, `create` and `create_remote` run `ALTER TABLE ... APPLY PATCHES IN PARTITION ID ... SETTINGS mutations_sync=1` before FREEZE / embedded BACKUP only for partitions with active patch parts (intersected with `--partitions`), requires ClickHouse 25.7+, skipped on older versions; mutated parts get new names, so the next incremental backup uploads them again, updates arriving between `APPLY PATCHES` and `FREEZE` are still not backed up, for embedded `ON CLUSTER` patches are applied on the initiator only, fix [#1734](https://github.com/Altinity/clickhouse-backup/issues/1734)

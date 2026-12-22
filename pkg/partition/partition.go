@@ -482,7 +482,8 @@ func ConvertPartitionsToIdsMapAndNamesList(ctx context.Context, ch *clickhouse.C
 		partitionArg = strings.Trim(partitionArg, " \t")
 		tablePattern := "*.*"
 		// when PARTITION BY is table specific, https://github.com/Altinity/clickhouse-backup/issues/916
-		if tablePatternDelimiterIndex := strings.Index(partitionArg, ":"); tablePatternDelimiterIndex != -1 {
+		// a tuple without a table prefix can contain ":" itself, for example in a DateTime value
+		if tablePatternDelimiterIndex := strings.Index(partitionArg, ":"); tablePatternDelimiterIndex != -1 && !strings.HasPrefix(partitionArg, "(") {
 			tablePattern = partitionArg[:tablePatternDelimiterIndex]
 			partitionArg = partitionArg[tablePatternDelimiterIndex+1:]
 		}
