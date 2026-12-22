@@ -3,6 +3,7 @@ package backup
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"runtime"
@@ -336,4 +337,57 @@ func TestMarkDuplicatedPartsDiffWithChecksumsOnly(t *testing.T) {
 		"all_2_2_0": false, // content changed
 		"all_3_3_0": false, // checksums.txt absent in the local backup
 	}, required)
+}
+
+// putFailsOnceMock reads the whole body on each attempt, fails the first one and keeps the body of the next one
+type putFailsOnceMock struct {
+	storage.RemoteStorage
+	attempts int
+	stored   []byte
+}
+
+func (m *putFailsOnceMock) PutFile(_ context.Context, _ string, r io.ReadCloser, _ int64) error {
+	body, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	if m.attempts++; m.attempts == 1 {
+		return errors.New("503 SlowDown")
+	}
+	m.stored = body
+	return nil
+}
+
+// https://github.com/Altinity/clickhouse-backup/issues/1291
+func TestUploadRetrySendsWholeFile(t *testing.T) {
+	ctx := context.Background()
+	content := []byte("CREATE TABLE db.t")
+	for name, upload := range map[string]func(b *Backuper, dir string) error{
+		"UploadPath": func(b *Backuper, dir string) error {
+			_, err := b.dst.UploadPath(ctx, dir, []string{"t.sql"}, "backup", b.cfg.General.RetriesOnFailure, b.cfg.General.RetriesDuration, 0, b, 0)
+			return err
+		},
+		"uploadSingleBackupFile": func(b *Backuper, dir string) error {
+			_, err := b.uploadSingleBackupFile(ctx, path.Join(dir, "t.sql"), "backup/t.sql")
+			return err
+		},
+		"uploadTableMetadataEmbedded": func(b *Backuper, dir string) error {
+			b.cfg.ClickHouse.EmbeddedBackupDisk = "backups"
+			b.EmbeddedBackupDataPath = dir
+			_, err := b.uploadTableMetadataEmbedded(ctx, "backup", "", metadata.TableMetadata{Database: "db", Table: "t"})
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, f := range []string{path.Join(dir, "t.sql"), path.Join(dir, "backup", "metadata", "db", "t.sql")} {
+				require.NoError(t, os.MkdirAll(path.Dir(f), 0o755))
+				require.NoError(t, os.WriteFile(f, content, 0o644))
+			}
+			remote := &putFailsOnceMock{}
+			require.NoError(t, upload(newPostUploadStatBackuper(remote), dir))
+			require.Equal(t, 2, remote.attempts)
+			require.Equal(t, string(content), string(remote.stored))
+		})
+	}
 }

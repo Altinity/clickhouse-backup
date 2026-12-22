@@ -589,6 +589,20 @@ func (b *Backuper) RemoveOldBackupsRemote(ctx context.Context) error {
 	return nil
 }
 
+// putLocalFile opens localFile on each call, so it can be retried, a failed attempt has already read its descriptor, https://github.com/Altinity/clickhouse-backup/issues/1291
+func (b *Backuper) putLocalFile(ctx context.Context, localFile, remoteFile string) error {
+	f, err := os.Open(localFile)
+	if err != nil {
+		return errors.Wrapf(err, "can't open %s", localFile)
+	}
+	defer func() {
+		if err := f.Close(); err != nil {
+			log.Warn().Msgf("can't close %v: %v", f, err)
+		}
+	}()
+	return b.dst.PutFile(ctx, remoteFile, f, 0)
+}
+
 func (b *Backuper) uploadSingleBackupFile(ctx context.Context, localFile, remoteFile string) (int64, error) {
 	if b.resume {
 		isProcessed, size, resumeErr := b.resumableState.IsAlreadyProcessed(remoteFile)
@@ -599,18 +613,9 @@ func (b *Backuper) uploadSingleBackupFile(ctx context.Context, localFile, remote
 			return size, nil
 		}
 	}
-	f, err := os.Open(localFile)
-	if err != nil {
-		return 0, errors.Wrapf(err, "can't open %s", localFile)
-	}
-	defer func() {
-		if err := f.Close(); err != nil {
-			log.Warn().Msgf("can't close %v: %v", f, err)
-		}
-	}()
 	retry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), b)
-	err = retry.RunCtx(ctx, func(ctx context.Context) error {
-		return b.dst.PutFile(ctx, remoteFile, f, 0)
+	err := retry.RunCtx(ctx, func(ctx context.Context) error {
+		return b.putLocalFile(ctx, localFile, remoteFile)
 	})
 	if err != nil {
 		return 0, errors.Wrapf(err, "can't upload %s", remoteFile)
@@ -1067,10 +1072,7 @@ func (b *Backuper) uploadTableMetadataEmbedded(ctx context.Context, backupName s
 		}
 	}
 	localTableMetaFile := path.Join(b.EmbeddedBackupDataPath, backupName, b.embeddedClusterPrefix, "metadata", common.TablePathEncode(tableMetadata.Database), fmt.Sprintf("%s.sql", common.TablePathEncode(tableMetadata.Table)))
-	var info os.FileInfo
-	var localReader *os.File
-	var err error
-	localReader, err = os.Open(localTableMetaFile)
+	info, err := os.Stat(localTableMetaFile)
 	if err != nil {
 		err = errors.Wrapf(err, "can't open %s", localTableMetaFile)
 		if requiredBackupName != "" {
@@ -1080,17 +1082,9 @@ func (b *Backuper) uploadTableMetadataEmbedded(ctx context.Context, backupName s
 
 		return 0, err
 	}
-	defer func() {
-		if closeErr := localReader.Close(); closeErr != nil {
-			log.Warn().Msgf("can't close %v: %v", localReader, closeErr)
-		}
-	}()
-	if info, err = os.Stat(localTableMetaFile); err != nil {
-		return 0, errors.Wrap(err, "Stat")
-	}
 	retry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), b)
 	err = retry.RunCtx(ctx, func(ctx context.Context) error {
-		return b.dst.PutFile(ctx, remoteTableMetaFile, localReader, 0)
+		return b.putLocalFile(ctx, localTableMetaFile, remoteTableMetaFile)
 	})
 	if err != nil {
 		return 0, errors.Wrap(err, "can't embeeded upload metadata")
