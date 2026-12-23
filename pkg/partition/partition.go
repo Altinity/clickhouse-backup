@@ -68,13 +68,19 @@ func splitUnquoted(s string, nested bool) []string {
 	return append(items, strings.TrimSpace(s[start:]))
 }
 
+// trimOuterParens "(1,'a')" -> "1,'a'"
+func trimOuterParens(s string) string {
+	s = strings.TrimSpace(s)
+	for len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return s
+}
+
 // splitPartitionTuples splits a --partitions value "(1,'a'),(2,'b')" or "((1,'a'),(2,'b'))" into "1,'a'" and "2,'b'",
 // "),(" inside a quoted value is kept, parentheses inside a value are literal
 func splitPartitionTuples(s string) []string {
-	s = strings.TrimSpace(s)
-	for strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") {
-		s = strings.TrimSpace(s[1 : len(s)-1])
-	}
+	s = trimOuterParens(s)
 	var tuples []string
 	start := 0
 	scanUnquoted(s, func(i int) bool {
@@ -160,6 +166,7 @@ func extractPartitionByFieldNames(s string) []struct {
 	return columns
 }
 
+// GetPartitionIdAndName partition is one tuple, with or without outer parentheses: "(1,'a')", "1,'a'"
 func GetPartitionIdAndName(ctx context.Context, ch *clickhouse.ClickHouse, database, table, createQuery, partition string) (string, string, error) {
 	if !strings.Contains(createQuery, "MergeTree") || !PartitionByRE.MatchString(createQuery) {
 		return "", "", nil
@@ -170,6 +177,7 @@ func GetPartitionIdAndName(ctx context.Context, ch *clickhouse.ClickHouse, datab
 		return "", "", nil
 	}
 	partitionExpr := ExtractPartitionByExpr(createQuery)
+	partition = trimOuterParens(partition)
 
 	version, err := ch.GetVersion(ctx)
 	if err != nil {

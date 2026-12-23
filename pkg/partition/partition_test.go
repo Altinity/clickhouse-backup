@@ -69,6 +69,16 @@ func TestSplitAndParsePartition(t *testing.T) {
 	require.Equal(t, [][]interface{}{{"'unterminated,1"}}, parsePartitionArg("('unterminated,1)"))
 }
 
+// GetPartitionIdAndName accepts a tuple with and without outer parentheses
+func TestTrimOuterParens(t *testing.T) {
+	for _, partition := range []string{"('2023-01-01','category1')", " ( '2023-01-01','category1' ) ", "'2023-01-01','category1'"} {
+		require.Equal(t, []interface{}{"2023-01-01", "category1"}, splitAndParsePartition(trimOuterParens(partition)))
+	}
+	require.Equal(t, "", trimOuterParens("()"))
+	require.Equal(t, "(", trimOuterParens("("))
+	require.Equal(t, "sales(legacy,1", trimOuterParens("(sales(legacy,1)"))
+}
+
 func TestExtractPartitionComponents(t *testing.T) {
 	require.Equal(t, []string{"year_month", "toString(event_date)"}, extractPartitionComponents("(year_month, toString(event_date))"))
 	require.Equal(t, []string{"(x % 4) + intDiv(y, 10)"}, extractPartitionComponents("(x % 4) + intDiv(y, 10)"))
