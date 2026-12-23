@@ -13,6 +13,10 @@ permissions:
 jobs:
   docker-tag-and-push:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # docker login to ghcr.io with GITHUB_TOKEN and image push
+      packages: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v7.0.1
@@ -35,5 +39,12 @@ jobs:
           DOCKER_REPO: ${{ secrets.DOCKER_REPO }}
           DOCKER_IMAGE: ${{ secrets.DOCKER_IMAGE }}
           DOCKER_REGISTRY: ${{ secrets.DOCKER_REGISTRY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           docker buildx imagetools create --progress plain --tag ${DOCKER_REGISTRY:-docker.io}/${DOCKER_REPO}/${DOCKER_IMAGE}:stable ${DOCKER_REGISTRY:-docker.io}/${DOCKER_REPO}/${DOCKER_IMAGE}:${{ github.event.inputs.docker_tag }}
+          docker buildx imagetools create --progress plain --tag ${DOCKER_REGISTRY:-docker.io}/${DOCKER_REPO}/${DOCKER_IMAGE}:stable-fips ${DOCKER_REGISTRY:-docker.io}/${DOCKER_REPO}/${DOCKER_IMAGE}:${{ github.event.inputs.docker_tag }}-fips
+
+          # GitHub Container Registry
+          echo ${GITHUB_TOKEN} | docker login -u $GITHUB_ACTOR --password-stdin ghcr.io
+          docker buildx imagetools create --progress plain --tag ghcr.io/${DOCKER_REPO}/${DOCKER_IMAGE}:stable ghcr.io/${DOCKER_REPO}/${DOCKER_IMAGE}:${{ github.event.inputs.docker_tag }}
+          docker buildx imagetools create --progress plain --tag ghcr.io/${DOCKER_REPO}/${DOCKER_IMAGE}:stable-fips ghcr.io/${DOCKER_REPO}/${DOCKER_IMAGE}:${{ github.event.inputs.docker_tag }}-fips

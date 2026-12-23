@@ -1067,7 +1067,25 @@ func (b *Backuper) dropExistsRBAC(ctx context.Context, kind string, name string,
 			name = quoteRBACIdentifier(name)
 		}
 		dropSQL := fmt.Sprintf("DROP %s IF EXISTS %s", kind, name)
-		if err := b.ch.QueryContext(ctx, dropSQL); err != nil {
+		// a concurrent restore of the same backup writes uuid/<id> and <type>/<name> znodes one by one,
+		// `replicated` access storage removes both in one keeper multi and fails with "No node" (code 999)
+		// when only uuid/<id> is written yet, retry until the concurrent writer finishes,
+		// look https://github.com/Altinity/clickhouse-backup/issues/1048
+		const maxDropAttempts = 10
+		var err error
+		for attempt := 1; attempt <= maxDropAttempts; attempt++ {
+			if err = b.ch.QueryContext(ctx, dropSQL); err == nil || !strings.Contains(err.Error(), "code: 999") || !strings.Contains(err.Error(), "No node") {
+				break
+			}
+			log.Warn().Msgf("%s attempt %d/%d failed, concurrent RBAC writer: %v", dropSQL, attempt, maxDropAttempts, err)
+			select {
+			case <-ctx.Done():
+				return errors.Wrap(ctx.Err(), "drop RBAC object")
+			// linear backoff 0.1s..1.0s with +/-50% jitter
+			case <-time.After(time.Duration(float64(time.Duration(attempt)*100*time.Millisecond) * (0.5 + rand.Float64()))):
+			}
+		}
+		if err != nil {
 			return errors.Wrap(err, "drop RBAC object")
 		}
 		return nil

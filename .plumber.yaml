@@ -1,0 +1,26 @@
+# Plumber settings for this repository. Only the differences from
+# Plumber's defaults are written here, every other check keeps its
+# default (see https://getplumber.io/docs/cli/github).
+extends: plumber:default
+version: "2.0"
+
+github:
+  controls:
+    githubActionMustComeFromAuthorizedSources:
+      # keep Plumber's list of trusted publishers, and add the two
+      # third-party actions the workflows use
+      includePlumberDefaults: true
+      trustedGithubActions:
+        - coverallsapp/github-action
+        - softprops/action-gh-release
+
+    # Repository settings, not workflow content: a pull request cannot
+    # change them. Delete each block once the setting exists.
+    branchMustBeProtected:
+      # branch protection or a ruleset on master
+      # https://getplumber.io/docs/cli/issues/ISSUE-501
+      enabled: false
+    tagMustBeProtected:
+      # a tag ruleset on all tags, restricting creation, update and deletion
+      # https://getplumber.io/docs/cli/issues/ISSUE-510
+      enabled: false
