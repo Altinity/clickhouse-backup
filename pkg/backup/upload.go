@@ -485,6 +485,14 @@ func (b *Backuper) uploadEpilogue(ctx context.Context, backupName string, delete
 		"version":          backupVersion,
 	}).Msg("done")
 
+	// cache the new backup, otherwise BackupList(parseMetadata=false) sorts it first and metrics describe the previous one,
+	// https://github.com/Altinity/clickhouse-backup/issues/1755
+	if metadataFile, statErr := b.statUploadedFile(ctx, remoteBackupMetaFile); statErr != nil {
+		log.Warn().Msgf("can't stat %s error: %v", remoteBackupMetaFile, statErr)
+	} else if cacheErr := b.dst.UpdateMetadataCacheEntry(ctx, storage.Backup{BackupMetadata: *backupMetadata, UploadDate: metadataFile.LastModified()}); cacheErr != nil {
+		log.Warn().Msgf("can't update metadata cache for %s error: %v", backupName, cacheErr)
+	}
+
 	// the state file lives inside the local backup directory which retention below can remove
 	b.closeResumableState()
 	// the backup is completely uploaded, every step below runs even when the previous one failed,
