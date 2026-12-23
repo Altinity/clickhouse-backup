@@ -187,7 +187,7 @@ func (f *rebaseFixture) setDiskType(diskType string) {
 	}
 }
 
-func (f *rebaseFixture) rebaseTable(t *testing.T) (int64, int64, int64, error) {
+func (f *rebaseFixture) rebaseTable(t *testing.T) (int64, int64, int64, int64, error) {
 	t.Helper()
 	return f.b.rebaseTable(context.Background(), f.inc2, f.chain, f.table, "mock-bucket", "", nil, f.concurrency)
 }
@@ -238,19 +238,22 @@ func newRebaseFixture(t *testing.T, dataFormat string) *rebaseFixture {
 
 	f.putTableMeta(t, "full", &metadata.TableMetadata{
 		Database: rebaseTestDB, Table: rebaseTestTable,
-		Parts:          map[string][]metadata.Part{rebaseTestDisk: {{Name: "part_full"}}},
+		Parts:          map[string][]metadata.Part{rebaseTestDisk: {{Name: "part_full", Size: 1000}}},
+		Size:           map[string]int64{rebaseTestDisk: 1000},
 		HashOfAllFiles: map[string]string{"part_full": "hash-full"},
 		Checksums:      map[string]uint64{"part_full": 42},
 	})
 	f.putTableMeta(t, "inc1", &metadata.TableMetadata{
 		Database: rebaseTestDB, Table: rebaseTestTable,
-		Parts:          map[string][]metadata.Part{rebaseTestDisk: {{Name: "part_full", Required: true}, {Name: "part_inc1"}}},
+		Parts:          map[string][]metadata.Part{rebaseTestDisk: {{Name: "part_full", Required: true}, {Name: "part_inc1", Size: 200}}},
+		Size:           map[string]int64{rebaseTestDisk: 200},
 		HashOfAllFiles: map[string]string{"part_inc1": "hash-inc1"},
 		Checksums:      map[string]uint64{"part_inc1": 43},
 	})
 	f.putTableMeta(t, "inc2", &metadata.TableMetadata{
 		Database: rebaseTestDB, Table: rebaseTestTable,
-		Parts: map[string][]metadata.Part{rebaseTestDisk: {{Name: "part_full", Required: true}, {Name: "part_inc1", Required: true}, {Name: "part_inc2"}}},
+		Parts: map[string][]metadata.Part{rebaseTestDisk: {{Name: "part_full", Required: true}, {Name: "part_inc1", Required: true}, {Name: "part_inc2", Size: 30}}},
+		Size:  map[string]int64{rebaseTestDisk: 30},
 	})
 
 	if dataFormat == DirectoryFormat {
@@ -396,10 +399,11 @@ func TestRebaseTableDirectory(t *testing.T) {
 	f := newRebaseFixture(t, DirectoryFormat)
 	oldMetaSize := int64(len(f.mock.files[rebaseTableMetaKey("inc2")]))
 
-	copiedBytes, objectDiskBytes, metadataDiff, err := f.rebaseTable(t)
+	copiedBytes, objectDiskBytes, dataBytes, metadataDiff, err := f.rebaseTable(t)
 	require.NoError(t, err)
 	require.Equal(t, int64(len("full-part-data")+len("inc1-part-data")), copiedBytes)
 	require.Equal(t, int64(0), objectDiskBytes)
+	require.Equal(t, int64(1000+200), dataBytes)
 
 	require.Equal(t, map[string]string{
 		rebasePartKey("inc2", "part_full", "data.bin"): rebasePartKey("full", "part_full", "data.bin"),
@@ -417,15 +421,30 @@ func TestRebaseTableDirectory(t *testing.T) {
 	require.Equal(t, map[string]string{"part_full": "hash-full", "part_inc1": "hash-inc1"}, tm.HashOfAllFiles)
 	require.Equal(t, map[string]uint64{"part_full": 42, "part_inc1": 43}, tm.Checksums)
 	require.Empty(t, tm.Files, "directory format must not append archives to Files")
+	requireRebasedSizes(t, tm)
+}
+
+// requireRebasedSizes - rebased parts must keep `size` of the source part and the table `size` must
+// include them, otherwise the download free space check counts them as unknown, see https://github.com/Altinity/clickhouse-backup/issues/1268
+func requireRebasedSizes(t *testing.T, tm *metadata.TableMetadata) {
+	t.Helper()
+	partSizes := map[string]uint64{}
+	for _, p := range tm.Parts[rebaseTestDisk] {
+		partSizes[p.Name] = p.Size
+	}
+	require.Equal(t, map[string]uint64{"part_full": 1000, "part_inc1": 200, "part_inc2": 30}, partSizes)
+	require.Equal(t, map[string]int64{rebaseTestDisk: 1000 + 200 + 30}, tm.Size)
 }
 
 func TestRebaseTableArchive(t *testing.T) {
 	f := newRebaseFixture(t, "tar")
 
-	copiedBytes, objectDiskBytes, _, err := f.rebaseTable(t)
+	copiedBytes, objectDiskBytes, dataBytes, _, err := f.rebaseTable(t)
 	require.NoError(t, err)
 	require.Equal(t, int64(len("full-part-archive-body")+len("inc1-part-archive-body")), copiedBytes)
 	require.Equal(t, int64(0), objectDiskBytes)
+	// data size is the on-disk size of the parts, not the compressed archive size
+	require.Equal(t, int64(1000+200), dataBytes)
 
 	require.Equal(t, map[string]string{
 		rebaseArchiveKey("inc2", "part_full"): rebaseArchiveKey("full", "part_full"),
@@ -435,6 +454,7 @@ func TestRebaseTableArchive(t *testing.T) {
 	tm := &metadata.TableMetadata{}
 	require.NoError(t, json.Unmarshal(f.mock.files[rebaseTableMetaKey("inc2")], tm))
 	require.ElementsMatch(t, []string{rebaseArchiveName("part_full"), rebaseArchiveName("part_inc1")}, tm.Files[rebaseTestDisk])
+	requireRebasedSizes(t, tm)
 }
 
 func TestRebaseTableNothingRequired(t *testing.T) {
@@ -445,10 +465,11 @@ func TestRebaseTableNothingRequired(t *testing.T) {
 	})
 	oldMetaBody := f.mock.files[rebaseTableMetaKey("inc2")]
 
-	copiedBytes, objectDiskBytes, metadataDiff, err := f.rebaseTable(t)
+	copiedBytes, objectDiskBytes, dataBytes, metadataDiff, err := f.rebaseTable(t)
 	require.NoError(t, err)
 	require.Equal(t, int64(0), copiedBytes)
 	require.Equal(t, int64(0), objectDiskBytes)
+	require.Equal(t, int64(0), dataBytes)
 	require.Equal(t, int64(0), metadataDiff)
 	require.Empty(t, f.mock.copied)
 	require.Equal(t, oldMetaBody, f.mock.files[rebaseTableMetaKey("inc2")], "table metadata must not be re-uploaded when nothing changed")
@@ -472,7 +493,7 @@ func TestRebaseTableObjectDiskBlobs(t *testing.T) {
 		f.mock.files[rebasePartKey("inc1", "part_inc1", "data.bin")] = []byte("2\n1\t7\n7\tabc/blob2\n0\n")
 
 		start := time.Now()
-		_, objectDiskBytes, _, err := f.rebaseTable(t)
+		_, objectDiskBytes, _, _, err := f.rebaseTable(t)
 		durations[concurrency] = time.Since(start)
 		require.NoError(t, err)
 		require.Equal(t, int64(40+7), objectDiskBytes)
@@ -631,7 +652,7 @@ func TestRebaseTableErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRebaseFixture(t, tc.dataFormat)
 			tc.mutate(t, f)
-			_, _, _, err := f.rebaseTable(t)
+			_, _, _, _, err := f.rebaseTable(t)
 			require.Error(t, err)
 			require.Contains(t, err.Error(), tc.wantErr)
 		})
