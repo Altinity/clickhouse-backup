@@ -127,34 +127,42 @@ func (c *COS) WalkAbsolute(ctx context.Context, prefix string, recursive bool, p
 		//
 		delimiter = ""
 	}
-	res, _, err := c.client.Bucket.Get(ctx, &cos.BucketGetOptions{
-		Delimiter: delimiter,
-		Prefix:    prefix,
-	})
-	if err != nil {
-		return errors.Wrap(err, "COS WalkAbsolute Bucket.Get")
-	}
-	// When recursive is false, only process all the backups in the CommonPrefixes part.
-	for _, dir := range res.CommonPrefixes {
-		if err := process(ctx, &cosFile{
-			name: strings.TrimPrefix(dir, prefix),
-		}); err != nil {
-			return errors.Wrap(err, "COS WalkAbsolute process prefix")
+	marker := ""
+	for {
+		// one response contains at most 1000 keys
+		res, _, err := c.client.Bucket.Get(ctx, &cos.BucketGetOptions{
+			Delimiter: delimiter,
+			Prefix:    prefix,
+			Marker:    marker,
+		})
+		if err != nil {
+			return errors.Wrap(err, "COS WalkAbsolute Bucket.Get")
 		}
-	}
-	if recursive {
-		for _, v := range res.Contents {
-			modifiedTime, _ := parseTime(v.LastModified)
+		// When recursive is false, only process all the backups in the CommonPrefixes part.
+		for _, dir := range res.CommonPrefixes {
 			if err := process(ctx, &cosFile{
-				name:         strings.TrimPrefix(v.Key, prefix),
-				lastModified: modifiedTime,
-				size:         v.Size,
+				name: strings.TrimPrefix(dir, prefix),
 			}); err != nil {
-				return errors.Wrap(err, "COS WalkAbsolute process content")
+				return errors.Wrap(err, "COS WalkAbsolute process prefix")
 			}
 		}
+		if recursive {
+			for _, v := range res.Contents {
+				modifiedTime, _ := parseTime(v.LastModified)
+				if err := process(ctx, &cosFile{
+					name:         strings.TrimPrefix(v.Key, prefix),
+					lastModified: modifiedTime,
+					size:         v.Size,
+				}); err != nil {
+					return errors.Wrap(err, "COS WalkAbsolute process content")
+				}
+			}
+		}
+		if !res.IsTruncated || res.NextMarker == "" {
+			return nil
+		}
+		marker = res.NextMarker
 	}
-	return nil
 }
 
 func (c *COS) GetFileReader(ctx context.Context, key string) (io.ReadCloser, error) {
