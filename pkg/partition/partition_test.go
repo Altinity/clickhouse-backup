@@ -48,6 +48,13 @@ func TestSplitAndParsePartition(t *testing.T) {
 	require.Equal(t, []interface{}{"O'Reilly", int64(202504)}, splitAndParsePartition("(O'Reilly,202504)"))
 	require.Equal(t, []interface{}{"O'Reilly", "us,east"}, splitAndParsePartition("O'Reilly, 'us,east'"))
 	require.Equal(t, []interface{}{"O''Reilly,east", int64(202504)}, splitAndParsePartition("('O''Reilly,east', 202504)"))
+	// parentheses inside a bare value are literal, an unbalanced one must not swallow the following commas
+	require.Equal(t, []interface{}{"sales(legacy", int64(202504)}, splitAndParsePartition("(sales(legacy,202504)"))
+	require.Equal(t, []interface{}{"a)b", int64(1)}, splitAndParsePartition("a)b,1"))
+	// String partition key value may be not valid UTF-8, the bytes must be passed as is
+	require.Equal(t, []interface{}{"\xff", int64(1)}, splitAndParsePartition("\xff,1"))
+	require.Equal(t, []interface{}{"\xffa,b", int64(1)}, splitAndParsePartition("('\xffa,b',1)"))
+	require.Equal(t, []interface{}{"'unterminated,1"}, splitAndParsePartition("'unterminated,1"))
 }
 
 func TestExtractPartitionComponents(t *testing.T) {
