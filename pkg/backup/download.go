@@ -727,6 +727,51 @@ func (b *Backuper) readRequiredTableMetadata(ctx context.Context, backupName str
 	return tm, nil
 }
 
+// requiredMetadataCache memoizes the remote metadata of the required backups chain during one table operation,
+// otherwise each inherited part re-reads the metadata of every backup of the chain, safe for concurrent use
+type requiredMetadataCache struct {
+	mu      sync.Mutex
+	entries map[requiredMetadataKey]*requiredMetadataEntry
+}
+
+type requiredMetadataKey struct {
+	backupName string
+	tableTitle metadata.TableTitle
+}
+
+type requiredMetadataEntry struct {
+	once   sync.Once
+	backup *metadata.BackupMetadata
+	table  *metadata.TableMetadata
+	err    error
+}
+
+func newRequiredMetadataCache() *requiredMetadataCache {
+	return &requiredMetadataCache{entries: map[requiredMetadataKey]*requiredMetadataEntry{}}
+}
+
+// readRequiredMetadataCached returns ReadBackupMetadataRemote and readRequiredTableMetadata results, each pair is read once per cache
+func (b *Backuper) readRequiredMetadataCached(ctx context.Context, cache *requiredMetadataCache, backupName string, tableTitle metadata.TableTitle) (*metadata.BackupMetadata, *metadata.TableMetadata, error) {
+	key := requiredMetadataKey{backupName: backupName, tableTitle: tableTitle}
+	cache.mu.Lock()
+	entry, exists := cache.entries[key]
+	if !exists {
+		entry = &requiredMetadataEntry{}
+		cache.entries[key] = entry
+	}
+	cache.mu.Unlock()
+	entry.once.Do(func() {
+		if entry.backup, entry.err = b.ReadBackupMetadataRemote(ctx, backupName); entry.err != nil {
+			entry.err = errors.Wrap(entry.err, "ReadBackupMetadataRemote")
+			return
+		}
+		if entry.table, entry.err = b.readRequiredTableMetadata(ctx, entry.backup.BackupName, tableTitle); entry.err != nil {
+			entry.err = errors.Wrap(entry.err, "readRequiredTableMetadata")
+		}
+	})
+	return entry.backup, entry.table, entry.err
+}
+
 func (b *Backuper) downloadTableMetadata(ctx context.Context, backupName string, disks []clickhouse.Disk, tableTitle metadata.TableTitle, schemaOnly bool, partitions []string, resume bool, logger zerolog.Logger) (*metadata.TableMetadata, uint64, error) {
 	start := time.Now()
 	size := uint64(0)
@@ -1908,6 +1953,7 @@ func (b *Backuper) downloadDiffParts(ctx context.Context, remoteBackup metadata.
 	diffRemoteFilesCache := map[string]*diffRemoteFileDownload{}
 	diffRemoteFilesLock := &sync.Mutex{}
 	isRebalancedAfterHardLinks := false
+	requiredMetadata := newRequiredMetadataCache()
 
 	requiredBackup, err := b.ReadBackupMetadataRemote(ctx, remoteBackup.RequiredBackup)
 	if err != nil {
@@ -2034,7 +2080,7 @@ func (b *Backuper) downloadDiffParts(ctx context.Context, remoteBackup metadata.
 							return nil
 						}
 					}
-					tableRemoteFiles, findErr := b.findDiffBackupFilesRemote(downloadDiffCtx, remoteBackup, requiredBackup, requiredTable, table, disks, diskForDownload, partForDownload)
+					tableRemoteFiles, findErr := b.findDiffBackupFilesRemote(downloadDiffCtx, remoteBackup, requiredBackup, requiredTable, requiredMetadata, table, disks, diskForDownload, partForDownload)
 					if findErr != nil {
 						return errors.Wrap(findErr, "findDiffBackupFilesRemote")
 					}
@@ -2198,25 +2244,19 @@ func (b *Backuper) checkNewPath(newPath string, part metadata.Part) error {
 	return nil
 }
 
-func (b *Backuper) findDiffBackupFilesRemote(ctx context.Context, backup metadata.BackupMetadata, requiredBackup *metadata.BackupMetadata, requiredTable *metadata.TableMetadata, table metadata.TableMetadata, disks []clickhouse.Disk, disk string, part metadata.Part) (map[string]string, error) {
+func (b *Backuper) findDiffBackupFilesRemote(ctx context.Context, backup metadata.BackupMetadata, requiredBackup *metadata.BackupMetadata, requiredTable *metadata.TableMetadata, requiredMetadata *requiredMetadataCache, table metadata.TableMetadata, disks []clickhouse.Disk, disk string, part metadata.Part) (map[string]string, error) {
 	log.Debug().Fields(map[string]interface{}{"database": table.Database, "table": table.Table, "part": part.Name, "logger": "findDiffBackupFilesRemote"}).Msg("start")
 	var err error
-	if requiredBackup == nil {
-		requiredBackup, err = b.ReadBackupMetadataRemote(ctx, backup.RequiredBackup)
+	if requiredBackup == nil || requiredTable == nil {
+		requiredBackup, requiredTable, err = b.readRequiredMetadataCached(ctx, requiredMetadata, backup.RequiredBackup, metadata.TableTitle{Database: table.Database, Table: table.Table})
 		if err != nil {
-			return nil, errors.Wrap(err, "ReadBackupMetadataRemote")
-		}
-	}
-	if requiredTable == nil {
-		requiredTable, err = b.readRequiredTableMetadata(ctx, requiredBackup.BackupName, metadata.TableTitle{Database: table.Database, Table: table.Table})
-		if err != nil {
-			log.Warn().Msgf("readRequiredTableMetadata %s / %s.%s return error", requiredBackup.BackupName, table.Database, table.Table)
-			return nil, errors.Wrap(err, "readRequiredTableMetadata")
+			log.Warn().Msgf("readRequiredMetadataCached %s / %s.%s return error", backup.RequiredBackup, table.Database, table.Table)
+			return nil, err
 		}
 	}
 
 	// recursive find if part in RequiredBackup also Required
-	tableRemoteFiles, found, err := b.findDiffRecursive(ctx, requiredBackup, table, requiredTable, disks, part, disk)
+	tableRemoteFiles, found, err := b.findDiffRecursive(ctx, requiredBackup, table, requiredTable, requiredMetadata, disks, part, disk)
 	if found {
 		return tableRemoteFiles, nil
 	}
@@ -2279,7 +2319,7 @@ func (b *Backuper) isCrossDiskDownloadIncompatible(disks []clickhouse.Disk, requ
 	return isPlainLocalDisk(currentDisk) != isPlainLocalDisk(requiredDiskInfo)
 }
 
-func (b *Backuper) findDiffRecursive(ctx context.Context, requiredBackup *metadata.BackupMetadata, table metadata.TableMetadata, requiredTable *metadata.TableMetadata, disks []clickhouse.Disk, part metadata.Part, disk string) (map[string]string, bool, error) {
+func (b *Backuper) findDiffRecursive(ctx context.Context, requiredBackup *metadata.BackupMetadata, table metadata.TableMetadata, requiredTable *metadata.TableMetadata, requiredMetadata *requiredMetadataCache, disks []clickhouse.Disk, part metadata.Part, disk string) (map[string]string, bool, error) {
 	log.Debug().Fields(map[string]interface{}{"database": table.Database, "table": table.Table, "part": part.Name, "logger": "findDiffRecursive"}).Msg("start")
 	found := false
 	for _, requiredParts := range requiredTable.Parts {
@@ -2287,8 +2327,8 @@ func (b *Backuper) findDiffRecursive(ctx context.Context, requiredBackup *metada
 			if requiredPart.Name == part.Name {
 				found = true
 				if requiredPart.Required {
-					// pass nil, nil to fetch the next level of the backup chain (requiredBackup.RequiredBackup)
-					tableRemoteFiles, err := b.findDiffBackupFilesRemote(ctx, *requiredBackup, nil, nil, table, disks, disk, part)
+					// pass nil, nil to fetch the next level of the backup chain (requiredBackup.RequiredBackup) via requiredMetadata
+					tableRemoteFiles, err := b.findDiffBackupFilesRemote(ctx, *requiredBackup, nil, nil, requiredMetadata, table, disks, disk, part)
 					if err != nil {
 						found = false
 						log.Warn().Msgf("try find %s.%s %s recursive return err: %v", table.Database, table.Table, part.Name, err)
