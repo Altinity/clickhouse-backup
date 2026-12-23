@@ -373,14 +373,17 @@ func (b *Backuper) rebaseScheduleTableParts(ctx context.Context, copyGroup *errg
 				objectDiskBytes += partBlobBytes
 			}
 			parts[i].Required = false
-			// required parts of `--diff-from-remote` have no `size`, without it the download free space check
-			// counts them as unknown, see https://github.com/Altinity/clickhouse-backup/issues/1268
-			parts[i].Size = srcPart.Size
-			if tm.Size == nil {
-				tm.Size = map[string]int64{}
+			// required parts of `create --diff-from-remote` have no `size` and are not counted in table `size` and `data_size`,
+			// without it the download free space check counts them as unknown, see https://github.com/Altinity/clickhouse-backup/issues/1268
+			// required parts of `upload --diff-from-remote` keep `size` from the full local backup and are already counted
+			if parts[i].Size == 0 {
+				parts[i].Size = srcPart.Size
+				if tm.Size == nil {
+					tm.Size = map[string]int64{}
+				}
+				tm.Size[dstDisk] += int64(srcPart.Size)
+				dataBytes += int64(srcPart.Size)
 			}
-			tm.Size[dstDisk] += int64(srcPart.Size)
-			dataBytes += int64(srcPart.Size)
 			if srcHash, hashExists := srcTable.HashOfAllFiles[partName]; hashExists {
 				if tm.HashOfAllFiles == nil {
 					tm.HashOfAllFiles = map[string]string{}

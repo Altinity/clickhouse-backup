@@ -457,6 +457,26 @@ func TestRebaseTableArchive(t *testing.T) {
 	requireRebasedSizes(t, tm)
 }
 
+// TestRebaseTableRequiredAlreadySized - `upload --diff-from-remote` / `upload --diff-from` mark parts of a full
+// local backup as required, they keep `size` and are already counted in the table `size` and backup `data_size`,
+// rebase must not count them twice
+func TestRebaseTableRequiredAlreadySized(t *testing.T) {
+	f := newRebaseFixture(t, DirectoryFormat)
+	f.putTableMeta(t, "inc2", &metadata.TableMetadata{
+		Database: rebaseTestDB, Table: rebaseTestTable,
+		Parts: map[string][]metadata.Part{rebaseTestDisk: {{Name: "part_full", Required: true, Size: 1000}, {Name: "part_inc1", Required: true, Size: 200}, {Name: "part_inc2", Size: 30}}},
+		Size:  map[string]int64{rebaseTestDisk: 1000 + 200 + 30},
+	})
+
+	_, _, dataBytes, _, err := f.rebaseTable(t)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), dataBytes)
+
+	tm := &metadata.TableMetadata{}
+	require.NoError(t, json.Unmarshal(f.mock.files[rebaseTableMetaKey("inc2")], tm))
+	requireRebasedSizes(t, tm)
+}
+
 func TestRebaseTableNothingRequired(t *testing.T) {
 	f := newRebaseFixture(t, DirectoryFormat)
 	f.putTableMeta(t, "inc2", &metadata.TableMetadata{
