@@ -195,7 +195,7 @@ func (b *Backuper) shouldSkipByTableEngine(t metadata.TableMetadata) bool {
 			return true
 		}
 		if engine != "" {
-			if shouldSkip, err := regexp.MatchString(fmt.Sprintf("(?mi)ENGINE\\s*=\\s*%s([\\(\\s]|\\s*)", engine), t.Query); err == nil && shouldSkip {
+			if shouldSkip, err := regexp.MatchString(fmt.Sprintf("(?mi)ENGINE\\s*=\\s*%s\\b", engine), t.Query); err == nil && shouldSkip {
 				log.Warn().Msgf("shouldSkipByTableEngine engine=%s found in : %s", engine, t.Query)
 				return true
 			} else if err != nil {
