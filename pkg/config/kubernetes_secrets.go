@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -32,10 +33,8 @@ func parseKubernetesSecretRef(value, defaultNamespace string) (namespace, secret
 	default:
 		return "", "", "", fmt.Errorf("invalid kubernetes secret ref %q: expected kubernetes/[namespace/]secretName/keyName", value)
 	}
-	for _, segment := range []string{namespace, secretName, secretKey} {
-		if segment == "" {
-			return "", "", "", fmt.Errorf("invalid kubernetes secret ref %q: empty segment", value)
-		}
+	if slices.Contains([]string{namespace, secretName, secretKey}, "") {
+		return "", "", "", fmt.Errorf("invalid kubernetes secret ref %q: empty segment", value)
 	}
 	return namespace, secretName, secretKey, nil
 }

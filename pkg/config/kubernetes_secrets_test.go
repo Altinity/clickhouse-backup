@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
@@ -21,7 +20,7 @@ func fakeSecretClient(objs ...runtime.Object) *fake.Clientset {
 
 func credentialsSecret() *corev1.Secret {
 	return &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "clickhouse-credentials"},
+		Namespace: "default", Name: "clickhouse-credentials",
 		Data: map[string][]byte{
 			"username": []byte("backup_user"),
 			"password": []byte("s3cret\n"),
@@ -67,7 +66,7 @@ func TestParseKubernetesSecretRef(t *testing.T) {
 
 func TestResolveKubernetesSecrets(t *testing.T) {
 	stringDataSecret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "other-ns", Name: "acc"},
+		Namespace: "other-ns", Name: "acc",
 		StringData: map[string]string{"user": "u2"},
 	}
 	ctx := context.Background()
@@ -181,7 +180,7 @@ func fakeCredentialsFactory(t *testing.T) func(context.Context) (kubernetes.Inte
 	t.Helper()
 	return func(context.Context) (kubernetes.Interface, string, error) {
 		return fakeSecretClient(credentialsSecret(), &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "acc"},
+			Namespace: "default", Name: "acc",
 			StringData: map[string]string{"user": "u2"},
 		}), "default", nil
 	}
