@@ -188,7 +188,7 @@ func (b *Backuper) rebaseBackupRegular(ctx context.Context, backupMetadata *meta
 		"rebase_concurrency": rebaseConcurrency,
 		"max_copy_object":    rebaseConcurrency * rebaseConcurrency,
 	}).Msg("rebase start")
-	var copiedBytes, objectDiskBytes, metadataSizeDiff int64
+	var copiedBytes, objectDiskBytes, dataBytes, metadataSizeDiff int64
 	rebaseGroup, rebaseCtx := errgroup.WithContext(ctx)
 	rebaseGroup.SetLimit(rebaseConcurrency)
 	for idx, t := range backupMetadata.Tables {
@@ -202,7 +202,7 @@ func (b *Backuper) rebaseBackupRegular(ctx context.Context, backupMetadata *meta
 				"table":     fmt.Sprintf("%s.%s", tableTitle.Database, tableTitle.Table),
 				"progress":  progress,
 			}).Msg("rebase table start")
-			tableCopiedBytes, tableObjectDiskBytes, tableMetadataDiff, rebaseErr := b.rebaseTable(rebaseCtx, backupMetadata, requiredBackups, tableTitle, srcBucket, remotePath, disks, rebaseConcurrency)
+			tableCopiedBytes, tableObjectDiskBytes, tableDataBytes, tableMetadataDiff, rebaseErr := b.rebaseTable(rebaseCtx, backupMetadata, requiredBackups, tableTitle, srcBucket, remotePath, disks, rebaseConcurrency)
 			if rebaseErr != nil {
 				return rebaseErr
 			}
@@ -217,6 +217,7 @@ func (b *Backuper) rebaseBackupRegular(ctx context.Context, backupMetadata *meta
 			}).Msg("rebase table finish")
 			atomic.AddInt64(&copiedBytes, tableCopiedBytes)
 			atomic.AddInt64(&objectDiskBytes, tableObjectDiskBytes)
+			atomic.AddInt64(&dataBytes, tableDataBytes)
 			atomic.AddInt64(&metadataSizeDiff, tableMetadataDiff)
 			return nil
 		})
@@ -228,6 +229,7 @@ func (b *Backuper) rebaseBackupRegular(ctx context.Context, backupMetadata *meta
 	backupMetadata.RequiredBackup = ""
 	backupMetadata.CompressedSize += uint64(copiedBytes)
 	backupMetadata.ObjectDiskSize += uint64(objectDiskBytes)
+	backupMetadata.DataSize += uint64(dataBytes)
 	if newMetadataSize := int64(backupMetadata.MetadataSize) + metadataSizeDiff; newMetadataSize > 0 {
 		backupMetadata.MetadataSize = uint64(newMetadataSize)
 	}
@@ -284,54 +286,55 @@ func (b *Backuper) readRequiredBackupsChain(ctx context.Context, backupMetadata 
 }
 
 // rebaseTable - copy all Required parts for one table from the required backups chain,
-// remove `required` attribute, update `hash_of_all_files` and overwrite remote table metadata,
+// remove `required` attribute, update `hash_of_all_files`, part and table `size` and overwrite remote table metadata,
 // parts are resolved serially, every CopyObject runs in copyGroup bounded by rebaseConcurrency,
 // see https://github.com/Altinity/clickhouse-backup/issues/1648
-func (b *Backuper) rebaseTable(ctx context.Context, backupMetadata *metadata.BackupMetadata, requiredBackups []*metadata.BackupMetadata, tableTitle metadata.TableTitle, srcBucket, remotePath string, disks []clickhouse.Disk, rebaseConcurrency int) (int64, int64, int64, error) {
+func (b *Backuper) rebaseTable(ctx context.Context, backupMetadata *metadata.BackupMetadata, requiredBackups []*metadata.BackupMetadata, tableTitle metadata.TableTitle, srcBucket, remotePath string, disks []clickhouse.Disk, rebaseConcurrency int) (int64, int64, int64, int64, error) {
 	backupName := backupMetadata.BackupName
 	tm, oldMetadataSize, err := b.readRemoteTableMetadata(ctx, backupName, tableTitle)
 	if err != nil {
-		return 0, 0, 0, errors.Wrapf(err, "readRemoteTableMetadata(%s, `%s`.`%s`)", backupName, tableTitle.Database, tableTitle.Table)
+		return 0, 0, 0, 0, errors.Wrapf(err, "readRemoteTableMetadata(%s, `%s`.`%s`)", backupName, tableTitle.Database, tableTitle.Table)
 	}
 	copyCtx, cancelCopy := context.WithCancel(ctx)
 	defer cancelCopy()
 	copyGroup, copyCtx := errgroup.WithContext(copyCtx)
 	copyGroup.SetLimit(rebaseConcurrency)
-	copiedBytes, objectDiskBytes, changed, scheduleErr := b.rebaseScheduleTableParts(copyCtx, copyGroup, backupMetadata, requiredBackups, tm, tableTitle, srcBucket, remotePath, disks)
+	copiedBytes, objectDiskBytes, dataBytes, changed, scheduleErr := b.rebaseScheduleTableParts(copyCtx, copyGroup, backupMetadata, requiredBackups, tm, tableTitle, srcBucket, remotePath, disks)
 	if scheduleErr != nil {
 		cancelCopy()
 	}
 	copyErr := copyGroup.Wait()
 	// scheduleErr cancels the copies, but a failed copy cancels copyCtx too, then scheduleErr is just `context canceled`
 	if scheduleErr != nil && (copyErr == nil || !errors.Is(scheduleErr, context.Canceled)) {
-		return 0, 0, 0, scheduleErr
+		return 0, 0, 0, 0, scheduleErr
 	}
 	if copyErr != nil {
-		return 0, 0, 0, errors.Wrapf(copyErr, "rebase `%s`.`%s`", tableTitle.Database, tableTitle.Table)
+		return 0, 0, 0, 0, errors.Wrapf(copyErr, "rebase `%s`.`%s`", tableTitle.Database, tableTitle.Table)
 	}
 	if !changed {
-		return 0, 0, 0, nil
+		return 0, 0, 0, 0, nil
 	}
 	newMetadataBody, err := json.MarshalIndent(tm, "", "\t")
 	if err != nil {
-		return 0, 0, 0, errors.Wrap(err, "can't marshal json")
+		return 0, 0, 0, 0, errors.Wrap(err, "can't marshal json")
 	}
 	remoteTableMetaFile := path.Join(backupName, "metadata", common.TablePathEncode(tableTitle.Database), fmt.Sprintf("%s.json", common.TablePathEncode(tableTitle.Table)))
 	retry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), b)
 	if err = retry.RunCtx(ctx, func(ctx context.Context) error {
 		return b.dst.PutFile(ctx, remoteTableMetaFile, io.NopCloser(bytes.NewReader(newMetadataBody)), 0)
 	}); err != nil {
-		return 0, 0, 0, errors.Wrapf(err, "can't upload %s", remoteTableMetaFile)
+		return 0, 0, 0, 0, errors.Wrapf(err, "can't upload %s", remoteTableMetaFile)
 	}
-	return copiedBytes, objectDiskBytes, int64(len(newMetadataBody)) - oldMetadataSize, nil
+	return copiedBytes, objectDiskBytes, dataBytes, int64(len(newMetadataBody)) - oldMetadataSize, nil
 }
 
 // rebaseScheduleTableParts - find every Required part of tm in the required backups chain, schedule its copies into copyGroup
-// and update tm in place, returned sizes are the scheduled ones, they are valid only when copyGroup.Wait() returns nil
-func (b *Backuper) rebaseScheduleTableParts(ctx context.Context, copyGroup *errgroup.Group, backupMetadata *metadata.BackupMetadata, requiredBackups []*metadata.BackupMetadata, tm *metadata.TableMetadata, tableTitle metadata.TableTitle, srcBucket, remotePath string, disks []clickhouse.Disk) (int64, int64, bool, error) {
+// and update tm in place, returned sizes are the scheduled ones, they are valid only when copyGroup.Wait() returns nil,
+// data size is the on-disk `size` of the rebased parts taken from the source part, like `data_size` of `create`
+func (b *Backuper) rebaseScheduleTableParts(ctx context.Context, copyGroup *errgroup.Group, backupMetadata *metadata.BackupMetadata, requiredBackups []*metadata.BackupMetadata, tm *metadata.TableMetadata, tableTitle metadata.TableTitle, srcBucket, remotePath string, disks []clickhouse.Disk) (int64, int64, int64, bool, error) {
 	backupName := backupMetadata.BackupName
 	requiredTables := make(map[string]*metadata.TableMetadata, len(requiredBackups))
-	var copiedBytes, objectDiskBytes int64
+	var copiedBytes, objectDiskBytes, dataBytes int64
 	changed := false
 	for dstDisk, parts := range tm.Parts {
 		for i := range parts {
@@ -339,12 +342,12 @@ func (b *Backuper) rebaseScheduleTableParts(ctx context.Context, copyGroup *errg
 				continue
 			}
 			partName := parts[i].Name
-			srcBackup, srcTable, srcDisk, findErr := b.findRequiredPartInChain(ctx, requiredBackups, requiredTables, tableTitle, partName)
+			srcBackup, srcTable, srcDisk, srcPart, findErr := b.findRequiredPartInChain(ctx, requiredBackups, requiredTables, tableTitle, partName)
 			if findErr != nil {
-				return 0, 0, false, findErr
+				return 0, 0, 0, false, findErr
 			}
 			if backupMetadata.DiskTypes[dstDisk] != srcBackup.DiskTypes[srcDisk] {
-				return 0, 0, false, errors.Errorf(
+				return 0, 0, 0, false, errors.Errorf(
 					"can't rebase `%s`.`%s` part %s: disk %s type %s in %s doesn't match disk %s type %s in %s",
 					tableTitle.Database, tableTitle.Table, partName,
 					srcDisk, srcBackup.DiskTypes[srcDisk], srcBackup.BackupName,
@@ -353,23 +356,34 @@ func (b *Backuper) rebaseScheduleTableParts(ctx context.Context, copyGroup *errg
 			}
 			partCopiedBytes, copyErr := b.rebaseCopyPart(ctx, copyGroup, backupMetadata, srcBackup, tm, tableTitle, srcBucket, remotePath, srcDisk, dstDisk, partName)
 			if copyErr != nil {
-				return 0, 0, false, copyErr
+				return 0, 0, 0, false, copyErr
 			}
 			copiedBytes += partCopiedBytes
 			// part on an object disk keeps only small metadata files in shadow,
 			// real blobs live under `object_disk_path` and must be copied too
 			hasBlobs, blobsErr := b.partOnObjectDisk(dstDisk, backupMetadata.DiskTypes, disks)
 			if blobsErr != nil {
-				return 0, 0, false, blobsErr
+				return 0, 0, 0, false, blobsErr
 			}
 			if hasBlobs {
 				partBlobBytes, blobCopyErr := b.rebaseCopyPartObjectDiskBlobs(ctx, copyGroup, backupMetadata, srcBackup, tableTitle, srcBucket, srcDisk, dstDisk, partName)
 				if blobCopyErr != nil {
-					return 0, 0, false, blobCopyErr
+					return 0, 0, 0, false, blobCopyErr
 				}
 				objectDiskBytes += partBlobBytes
 			}
 			parts[i].Required = false
+			// required parts of `create --diff-from-remote` have no `size` and are not counted in table `size` and `data_size`,
+			// without it the download free space check counts them as unknown, see https://github.com/Altinity/clickhouse-backup/issues/1268
+			// required parts of `upload --diff-from-remote` keep `size` from the full local backup and are already counted
+			if parts[i].Size == 0 {
+				parts[i].Size = srcPart.Size
+				if tm.Size == nil {
+					tm.Size = map[string]int64{}
+				}
+				tm.Size[dstDisk] += int64(srcPart.Size)
+				dataBytes += int64(srcPart.Size)
+			}
 			if srcHash, hashExists := srcTable.HashOfAllFiles[partName]; hashExists {
 				if tm.HashOfAllFiles == nil {
 					tm.HashOfAllFiles = map[string]string{}
@@ -385,7 +399,7 @@ func (b *Backuper) rebaseScheduleTableParts(ctx context.Context, copyGroup *errg
 			changed = true
 		}
 	}
-	return copiedBytes, objectDiskBytes, changed, nil
+	return copiedBytes, objectDiskBytes, dataBytes, changed, nil
 }
 
 // partOnObjectDisk - report whether parts on diskName store their data as object storage blobs under `object_disk_path`,
@@ -486,14 +500,14 @@ func (b *Backuper) rebaseCopyPartObjectDiskBlobs(ctx context.Context, copyGroup 
 
 // findRequiredPartInChain - walk over the required backups chain (nearest ancestor first) and find the backup
 // which really contains partName data (part exists in its table metadata without `required` attribute)
-func (b *Backuper) findRequiredPartInChain(ctx context.Context, requiredBackups []*metadata.BackupMetadata, requiredTables map[string]*metadata.TableMetadata, tableTitle metadata.TableTitle, partName string) (*metadata.BackupMetadata, *metadata.TableMetadata, string, error) {
+func (b *Backuper) findRequiredPartInChain(ctx context.Context, requiredBackups []*metadata.BackupMetadata, requiredTables map[string]*metadata.TableMetadata, tableTitle metadata.TableTitle, partName string) (*metadata.BackupMetadata, *metadata.TableMetadata, string, metadata.Part, error) {
 	for _, requiredBackup := range requiredBackups {
 		requiredTable, exists := requiredTables[requiredBackup.BackupName]
 		if !exists {
 			var err error
 			requiredTable, _, err = b.readRemoteTableMetadata(ctx, requiredBackup.BackupName, tableTitle)
 			if err != nil {
-				return nil, nil, "", errors.Wrapf(err, "readRemoteTableMetadata(%s, `%s`.`%s`)", requiredBackup.BackupName, tableTitle.Database, tableTitle.Table)
+				return nil, nil, "", metadata.Part{}, errors.Wrapf(err, "readRemoteTableMetadata(%s, `%s`.`%s`)", requiredBackup.BackupName, tableTitle.Database, tableTitle.Table)
 			}
 			requiredTables[requiredBackup.BackupName] = requiredTable
 		}
@@ -504,12 +518,12 @@ func (b *Backuper) findRequiredPartInChain(ctx context.Context, requiredBackups 
 						// data is deeper in the chain
 						break
 					}
-					return requiredBackup, requiredTable, srcDisk, nil
+					return requiredBackup, requiredTable, srcDisk, srcParts[j], nil
 				}
 			}
 		}
 	}
-	return nil, nil, "", errors.Errorf("`%s`.`%s` part %s not found in the whole required backups chain", tableTitle.Database, tableTitle.Table, partName)
+	return nil, nil, "", metadata.Part{}, errors.Errorf("`%s`.`%s` part %s not found in the whole required backups chain", tableTitle.Database, tableTitle.Table, partName)
 }
 
 // rebaseCopyPart - schedule copy of one part data from srcBackup into backupMetadata.BackupName via server-side CopyObject with retries

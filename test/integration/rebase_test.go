@@ -274,6 +274,7 @@ func runRebaseScenario(t *testing.T, r *require.Assertions, env *TestEnvironment
 	type partMeta struct {
 		Name     string `json:"name"`
 		Required bool   `json:"required,omitempty"`
+		Size     uint64 `json:"size,omitempty"`
 	}
 	type tableMetaJSON struct {
 		Parts          map[string][]partMeta `json:"parts"`
@@ -290,6 +291,7 @@ func runRebaseScenario(t *testing.T, r *require.Assertions, env *TestEnvironment
 			partsCount += len(parts)
 			for _, p := range parts {
 				r.Falsef(p.Required, "%s disk %s part %s: expected Required=false after rebase; metadata=%s", table, disk, p.Name, out)
+				r.NotZerof(p.Size, "%s disk %s part %s: expected size from the source part after rebase; metadata=%s", table, disk, p.Name, out)
 			}
 		}
 		r.Equalf(3, partsCount, "%s: expected 3 parts after rebase; metadata=%s", table, out)

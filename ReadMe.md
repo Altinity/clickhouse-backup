@@ -565,6 +565,25 @@ api:
 
 ```
 
+## Kubernetes secrets references
+
+Any string parameter in the config file (and in environment variables / `--env` overrides) can reference a Kubernetes Secret instead of holding a literal value:
+
+```yaml
+clickhouse:
+  username: kubernetes/clickhouse-credentials/username
+  password: kubernetes/clickhouse-credentials/password
+```
+
+Syntax: `kubernetes/secretName/keyName` (secret is looked up in the pod's own namespace) or `kubernetes/namespace/secretName/keyName`. The value is taken from the secret's `data` field (or `stringData`) and applied to the config verbatim, without trimming trailing newlines. The `kubernetes/` prefix is reserved in config string values: a value that starts with it must be a valid reference, otherwise config loading fails.
+
+Notes:
+- clickhouse-backup resolves references on every config load and reload (`server` and `watch` re-read the secret on their reload interval, so rotated credentials are picked up automatically). Map and slice config parameters are not scanned.
+- In-cluster credentials are used automatically (`rest.InClusterConfig`); outside the cluster the standard kubeconfig loading rules apply. The default namespace is `$POD_NAMESPACE`, then the service account namespace file, then `default`. The API requires `get` permission on `secrets` in the referenced namespaces.
+- If the secret can't be fetched, config loading fails and running long-lived commands keep their previous config; the kubernetes client is initialized with a 10 second timeout.
+- The kubernetes client is created lazily: configs without secret references never contact the API server, and the feature adds no runtime cost for them.
+- `clickhouse-backup print-config` prints resolved secret values (as it already does for inline passwords).
+
 ## Concurrency, CPU and Memory usage recommendation
 
 `upload_concurrency` and `download_concurrency` define how many parallel download / upload go-routines will start independently of the remote storage type.
@@ -1252,6 +1271,7 @@ OPTIONS:
    --skip-projections db_pattern.table_pattern:projections_pattern [ --skip-projections db_pattern.table_pattern:projections_pattern ]  Skip make hardlinks to *.proj/* files during backup restoring, format db_pattern.table_pattern:projections_pattern, use https://pkg.go.dev/path/filepath#Match syntax
    --resume, --resumable                                                                                                                Save intermediate download state and resume download if backup exists on remote storage, ignored with 'remote_storage: custom' or 'use_embedded_backup_restore: true'
    --restore-schema-as-attach                                                                                                           Use DETACH/ATTACH instead of DROP/CREATE for schema restoration
+   --replicated-copy-to-detached                                                                                                        Copy data to detached folder for Replicated*MergeTree tables but skip ATTACH PART step
    --hardlink-exists-files                                                                                                              Create hardlinks for existing files instead of downloading
    --disk-limit int                                                                                                                     Refuse download when usage of any local disk would exceed this percent (1-100) after download, overrides general->download_disk_limit, 0 means use config value, https://github.com/Altinity/clickhouse-backup/issues/1458 (default: 0)
    --allow-missing-files                                                                                                                Skip data part files which are missing on remote storage (404/NoSuchKey) with an error log and drop them from local table metadata instead of failing, salvage mode for partially corrupted backups, overrides general->allow_missing_files_on_download, https://github.com/Altinity/clickhouse-backup/issues/1456

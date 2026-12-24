@@ -1,13 +1,17 @@
 package filesystemhelper
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Altinity/clickhouse-backup/v2/pkg/clickhouse"
 	"github.com/Altinity/clickhouse-backup/v2/pkg/common"
 	"github.com/Altinity/clickhouse-backup/v2/pkg/metadata"
+
+	"github.com/pkg/errors"
 )
 
 func TestIsSkipProjections(t *testing.T) {
@@ -190,5 +194,124 @@ func TestMoveShadowToBackupRequiredPartChecksums(t *testing.T) {
 	}
 	if len(checksums) != 1 || checksums["all_1_1_0"] != expected {
 		t.Fatalf("expected checksums only for all_1_1_0=%d, got %v", expected, checksums)
+	}
+}
+
+// an unreadable part directory must fail MoveShadowToBackup, previously the Walk callback ignored err,
+// created an empty part in the backup and dereferenced a possibly nil info
+func TestMoveShadowToBackupWalkError(t *testing.T) {
+	shadowPath := t.TempDir()
+	partPath := filepath.Join(shadowPath, "store", "abc", "abcdef", "all_1_1_0")
+	if err := os.MkdirAll(partPath, 0750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(partPath, "checksums.txt"), []byte("checksums"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(partPath, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(partPath, 0750) })
+	disk := clickhouse.Disk{Name: "default", Type: "local"}
+	parts, _, _, err := MoveShadowToBackup(shadowPath, t.TempDir(), nil, &clickhouse.Table{Database: "db", Name: "table"}, metadata.TableMetadata{}, disk, nil, 25008000, false)
+	if err == nil {
+		t.Fatalf("expected error for unreadable part directory, got parts %v", parts)
+	}
+	if !os.IsPermission(errors.Cause(err)) || !strings.Contains(err.Error(), partPath) {
+		t.Fatalf("expected permission error with path %s, got %v", partPath, err)
+	}
+}
+
+func writeShadowParts(t testing.TB, tablePath string, files []string) {
+	for _, name := range files {
+		filePath := filepath.Join(tablePath, name)
+		if err := os.MkdirAll(filepath.Dir(filePath), 0750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filePath, []byte(name), 0640); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// required parts and their projection sub paths must be added once, as a part directory name,
+// and must not be linked to the backup, other parts must be linked
+func TestMoveShadowToBackupDiffFromRemote(t *testing.T) {
+	shadowPath := t.TempDir()
+	backupPartsPath := t.TempDir()
+	tablePath := filepath.Join(shadowPath, "store", "abc", "abcdef")
+	writeShadowParts(t, tablePath, []string{
+		"all_1_1_0/checksums.txt", "all_1_1_0/data.bin", "all_1_1_0/p.proj/checksums.txt", "all_1_1_0/p.proj/data.bin",
+		"all_2_2_0/checksums.txt", "all_2_2_0/p.proj/checksums.txt",
+		"all_3_3_0/checksums.txt",
+		"all_11_11_0/checksums.txt",
+		"detached/all_4_4_0/checksums.txt",
+	})
+	disk := clickhouse.Disk{Name: "default", Type: "local"}
+	diffTable := metadata.TableMetadata{
+		Database: "db",
+		Table:    "table",
+		Parts:    map[string][]metadata.Part{"default": {{Name: "all_1_1_0"}, {Name: "all_3_3_0"}, {Name: "all_1_1"}, {Name: "all_1"}, {Name: "all_5_5_0"}}},
+	}
+	parts, _, _, err := MoveShadowToBackup(shadowPath, backupPartsPath, nil, &clickhouse.Table{Database: "db", Name: "table"}, diffTable, disk, nil, 25008000, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actual := map[string]bool{}
+	for _, p := range parts {
+		if _, exists := actual[p.Name]; exists {
+			t.Errorf("duplicated part %s", p.Name)
+		}
+		actual[p.Name] = p.Required
+	}
+	expected := map[string]bool{"all_1_1_0": true, "all_2_2_0": false, "all_3_3_0": true, "all_11_11_0": false}
+	if len(actual) != len(expected) {
+		t.Fatalf("expected parts %v, got %v", expected, actual)
+	}
+	for name, required := range expected {
+		if r, exists := actual[name]; !exists || r != required {
+			t.Errorf("part %s: expected required=%v, got exists=%v required=%v", name, required, exists, r)
+		}
+	}
+	for _, name := range []string{"all_2_2_0/checksums.txt", "all_2_2_0/p.proj/checksums.txt", "all_11_11_0/checksums.txt"} {
+		if _, err := os.Stat(filepath.Join(backupPartsPath, name)); err != nil {
+			t.Errorf("%s must be linked to backup: %v", name, err)
+		}
+	}
+	for _, name := range []string{"all_1_1_0", "all_3_3_0", "detached"} {
+		if _, err := os.Stat(filepath.Join(backupPartsPath, name)); !os.IsNotExist(err) {
+			t.Errorf("%s must not be linked to backup, stat error: %v", name, err)
+		}
+	}
+}
+
+// all parts are required, the worst case of create --diff-from-remote
+func BenchmarkMoveShadowToBackupDiffFromRemote(b *testing.B) {
+	for _, partsCount := range []int{1000, 4000, 14000} {
+		b.Run(fmt.Sprintf("parts=%d", partsCount), func(b *testing.B) {
+			shadowPath := b.TempDir()
+			tablePath := filepath.Join(shadowPath, "store", "abc", "abcdef")
+			files := make([]string, 0, partsCount*3)
+			diffParts := make([]metadata.Part, 0, partsCount)
+			for i := 0; i < partsCount; i++ {
+				name := fmt.Sprintf("all_%d_%d_0", i, i)
+				files = append(files, name+"/checksums.txt", name+"/data.bin", name+"/data.cmrk3")
+				diffParts = append(diffParts, metadata.Part{Name: name})
+			}
+			writeShadowParts(b, tablePath, files)
+			diffTable := metadata.TableMetadata{Database: "db", Table: "table", Parts: map[string][]metadata.Part{"default": diffParts}}
+			disk := clickhouse.Disk{Name: "default", Type: "local"}
+			table := &clickhouse.Table{Database: "db", Name: "table"}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				parts, _, _, err := MoveShadowToBackup(shadowPath, b.TempDir(), nil, table, diffTable, disk, nil, 25008000, false)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if len(parts) != partsCount {
+					b.Fatalf("expected %d parts, got %d", partsCount, len(parts))
+				}
+			}
+		})
 	}
 }
