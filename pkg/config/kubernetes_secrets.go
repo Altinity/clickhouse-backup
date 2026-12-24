@@ -3,12 +3,16 @@ package config
 import (
 	"context"
 	"fmt"
+	"os"
 	"reflect"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
 )
 
 // k8sSecretPrefix marks a config string value as a reference to a Kubernetes Secret.
@@ -102,4 +106,84 @@ func getSecretMemoized(ctx context.Context, client kubernetes.Interface, memo ma
 	}
 	memo[key] = secret
 	return secret, nil
+}
+
+// newKubernetesClient builds the client used to resolve secret refs and reports the
+// default namespace for refs that omit one. Overridden in tests with a fake clientset.
+var newKubernetesClient = defaultKubernetesClientFactory
+
+// k8sNamespaceFile is the in-cluster namespace file, a var so tests can point it elsewhere.
+var k8sNamespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+
+// k8sClientTimeout bounds secret resolution so config reloads and `print-config` on a
+// broken cluster fail fast instead of hanging.
+const k8sClientTimeout = 10 * time.Second
+
+func defaultKubernetesClientFactory(ctx context.Context) (kubernetes.Interface, string, error) {
+	restCfg, err := rest.InClusterConfig()
+	if err != nil {
+		loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
+		restCfg, err = clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
+			loadingRules, &clientcmd.ConfigOverrides{},
+		).ClientConfig()
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	client, err := kubernetes.NewForConfig(restCfg)
+	if err != nil {
+		return nil, "", err
+	}
+	namespace, err := defaultPodNamespace()
+	if err != nil {
+		return nil, "", err
+	}
+	return client, namespace, nil
+}
+
+// defaultPodNamespace returns $POD_NAMESPACE, then the in-cluster namespace file, then "default".
+func defaultPodNamespace() (string, error) {
+	if ns := os.Getenv("POD_NAMESPACE"); ns != "" {
+		return ns, nil
+	}
+	data, err := os.ReadFile(k8sNamespaceFile)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "default", nil
+		}
+		return "", err
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
+// applyKubernetesSecretRefs resolves every kubernetes/ secret ref in cfg.
+// The k8s client is built lazily: a config without refs never touches the factory.
+func applyKubernetesSecretRefs(cfg *Config) error {
+	if !hasKubernetesSecretRef(reflect.ValueOf(cfg).Elem()) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), k8sClientTimeout)
+	defer cancel()
+	client, defaultNamespace, err := newKubernetesClient(ctx)
+	if err != nil {
+		return fmt.Errorf("can't init kubernetes client to resolve secret refs: %w", err)
+	}
+	return resolveKubernetesSecrets(ctx, cfg, client, defaultNamespace)
+}
+
+// hasKubernetesSecretRef scans string fields for the reserved prefix without resolving anything.
+func hasKubernetesSecretRef(v reflect.Value) bool {
+	switch v.Kind() {
+	case reflect.Pointer:
+		return !v.IsNil() && hasKubernetesSecretRef(v.Elem())
+	case reflect.Struct:
+		for i := v.NumField() - 1; i >= 0; i-- {
+			if v.Type().Field(i).IsExported() && hasKubernetesSecretRef(v.Field(i)) {
+				return true
+			}
+		}
+	case reflect.String:
+		return strings.HasPrefix(v.String(), k8sSecretPrefix)
+	}
+	return false
 }

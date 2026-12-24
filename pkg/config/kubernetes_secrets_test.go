@@ -2,12 +2,15 @@ package config
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
@@ -164,4 +167,98 @@ func TestResolveKubernetesSecrets(t *testing.T) {
 			t.Errorf("slice element was modified: %v", cfg.ClickHouse.SkipTables)
 		}
 	})
+}
+
+// stubK8sFactory replaces the client factory for the duration of the test.
+func stubK8sFactory(t *testing.T, factory func(ctx context.Context) (kubernetes.Interface, string, error)) {
+	t.Helper()
+	orig := newKubernetesClient
+	newKubernetesClient = factory
+	t.Cleanup(func() { newKubernetesClient = orig })
+}
+
+func fakeCredentialsFactory(t *testing.T) func(context.Context) (kubernetes.Interface, string, error) {
+	t.Helper()
+	return func(context.Context) (kubernetes.Interface, string, error) {
+		return fakeSecretClient(credentialsSecret(), &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "acc"},
+			StringData: map[string]string{"user": "u2"},
+		}), "default", nil
+	}
+}
+
+func writeTempConfig(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yml")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+const baseYaml = "general:\n  remote_storage: none\n  disable_environment_override: true\n"
+
+func TestLoadConfigKubernetesSecretRef(t *testing.T) {
+	stubK8sFactory(t, fakeCredentialsFactory(t))
+	path := writeTempConfig(t, baseYaml+"clickhouse:\n  username: kubernetes/clickhouse-credentials/username\n")
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.ClickHouse.Username != "backup_user" {
+		t.Errorf("clickhouse username = %q, want %q", cfg.ClickHouse.Username, "backup_user")
+	}
+}
+
+func TestLoadConfigKubernetesSecretRefMissing(t *testing.T) {
+	stubK8sFactory(t, fakeCredentialsFactory(t))
+	path := writeTempConfig(t, baseYaml+"clickhouse:\n  username: kubernetes/absent/key\n")
+	_, err := LoadConfig(path)
+	if err == nil || !strings.Contains(err.Error(), "kubernetes/absent/key") {
+		t.Fatalf("want error mentioning the ref, got %v", err)
+	}
+}
+
+func TestLoadConfigNoSecretRefsSkipsClient(t *testing.T) {
+	stubK8sFactory(t, func(context.Context) (kubernetes.Interface, string, error) {
+		t.Error("kubernetes client factory called without any secret ref in config")
+		return nil, "", nil
+	})
+	path := writeTempConfig(t, baseYaml)
+	if _, err := LoadConfig(path); err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+}
+
+func TestLoadConfigSecretRefFromEnv(t *testing.T) {
+	stubK8sFactory(t, fakeCredentialsFactory(t))
+	t.Setenv("CLICKHOUSE_PASSWORD", "kubernetes/clickhouse-credentials/password")
+	path := writeTempConfig(t, "general:\n  remote_storage: none\n")
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.ClickHouse.Password != "s3cret\n" {
+		t.Errorf("clickhouse password = %q, want verbatim secret value", cfg.ClickHouse.Password)
+	}
+}
+
+func TestDefaultPodNamespace(t *testing.T) {
+	t.Setenv("POD_NAMESPACE", "")
+	dir := t.TempDir()
+	nsFile := filepath.Join(dir, "namespace")
+	if err := os.WriteFile(nsFile, []byte("my-ns\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	origFile, origEnv := k8sNamespaceFile, os.Getenv("POD_NAMESPACE")
+	k8sNamespaceFile = nsFile
+	t.Cleanup(func() { k8sNamespaceFile = origFile; os.Setenv("POD_NAMESPACE", origEnv) })
+	ns, err := defaultPodNamespace()
+	if err != nil || ns != "my-ns" {
+		t.Errorf("defaultPodNamespace() = %q, %v; want my-ns", ns, err)
+	}
+	t.Setenv("POD_NAMESPACE", "env-ns")
+	if ns, err = defaultPodNamespace(); err != nil || ns != "env-ns" {
+		t.Errorf("defaultPodNamespace() = %q, %v; want env-ns (POD_NAMESPACE wins)", ns, err)
+	}
 }
