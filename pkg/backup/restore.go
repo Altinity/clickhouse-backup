@@ -2900,6 +2900,7 @@ func (b *Backuper) prepareRequiredPartsForRestore(ctx context.Context, backupNam
 		return nil
 	}
 	dbAndTableDir := path.Join(common.TablePathEncode(backupTable.Database), common.TablePathEncode(backupTable.Table))
+	requiredMetadata := newRequiredMetadataCache()
 	for diskName, parts := range backupTable.Parts {
 		for _, part := range parts {
 			activeDisk := diskName
@@ -2922,7 +2923,7 @@ func (b *Backuper) prepareRequiredPartsForRestore(ctx context.Context, backupNam
 				}
 				continue
 			}
-			if err := b.restoreRequiredPart(ctx, backupMetadata, backupTable, diskName, part, activeDisk, dstPath, dbAndTableDir, diskMap, disks); err != nil {
+			if err := b.restoreRequiredPart(ctx, backupMetadata, backupTable, diskName, part, activeDisk, dstPath, dbAndTableDir, diskMap, disks, requiredMetadata); err != nil {
 				return err
 			}
 		}
@@ -2930,7 +2931,7 @@ func (b *Backuper) prepareRequiredPartsForRestore(ctx context.Context, backupNam
 	return nil
 }
 
-func (b *Backuper) restoreRequiredPart(ctx context.Context, backupMetadata metadata.BackupMetadata, backupTable metadata.TableMetadata, diskName string, part metadata.Part, activeDisk, dstPath, dbAndTableDir string, diskMap map[string]string, disks []clickhouse.Disk) error {
+func (b *Backuper) restoreRequiredPart(ctx context.Context, backupMetadata metadata.BackupMetadata, backupTable metadata.TableMetadata, diskName string, part metadata.Part, activeDisk, dstPath, dbAndTableDir string, diskMap map[string]string, disks []clickhouse.Disk, requiredMetadata *requiredMetadataCache) error {
 	srcPath, found, err := b.findRequiredPartLocal(ctx, backupMetadata.RequiredBackup, backupTable, diskName, part, activeDisk, dbAndTableDir, diskMap, disks)
 	if err != nil {
 		return errors.Wrap(err, "findRequiredPartLocal")
@@ -2940,13 +2941,9 @@ func (b *Backuper) restoreRequiredPart(ctx context.Context, backupMetadata metad
 		return b.makePartHardlinks(srcPath, dstPath)
 	}
 
-	requiredBackup, err := b.ReadBackupMetadataRemote(ctx, backupMetadata.RequiredBackup)
+	requiredBackup, requiredTable, err := b.readRequiredMetadataCached(ctx, requiredMetadata, backupMetadata.RequiredBackup, metadata.TableTitle{Database: backupTable.Database, Table: backupTable.Table})
 	if err != nil {
-		return errors.Wrap(err, "ReadBackupMetadataRemote")
-	}
-	requiredTable, err := b.readRequiredTableMetadata(ctx, requiredBackup.BackupName, metadata.TableTitle{Database: backupTable.Database, Table: backupTable.Table})
-	if err != nil {
-		return errors.Wrap(err, "readRequiredTableMetadata")
+		return err
 	}
 	for requiredDisk, requiredParts := range requiredTable.Parts {
 		for _, requiredPart := range requiredParts {
@@ -2954,7 +2951,7 @@ func (b *Backuper) restoreRequiredPart(ctx context.Context, backupMetadata metad
 				continue
 			}
 			if requiredPart.Required {
-				return b.restoreRequiredPart(ctx, *requiredBackup, *requiredTable, requiredDisk, requiredPart, activeDisk, dstPath, dbAndTableDir, diskMap, disks)
+				return b.restoreRequiredPart(ctx, *requiredBackup, *requiredTable, requiredDisk, requiredPart, activeDisk, dstPath, dbAndTableDir, diskMap, disks, requiredMetadata)
 			}
 			return b.downloadRequiredPartForRestore(ctx, *requiredBackup, *requiredTable, backupTable, requiredDisk, part, activeDisk, dstPath, dbAndTableDir, diskMap)
 		}
@@ -3148,6 +3145,7 @@ func (b *Backuper) restorePlainDiskParts(ctx context.Context, backupName string,
 		"operation": "restorePlainDiskParts",
 		"table":     fmt.Sprintf("%s.%s", backupTable.Database, backupTable.Table),
 	}).Logger()
+	requiredMetadata := newRequiredMetadataCache()
 	for diskName, parts := range backupTable.Parts {
 		if !backupMetadata.IsPlainDisk(diskName) {
 			continue
@@ -3209,7 +3207,7 @@ func (b *Backuper) restorePlainDiskParts(ctx context.Context, backupName string,
 			srcDiskName := diskName
 			if part.Required && backupMetadata.RequiredBackup != "" {
 				var findRecursiveErr error
-				srcBackupName, srcDiskName, findRecursiveErr = b.findObjectDiskPartRecursive(ctx, backupMetadata, backupTable, part, diskName, logger)
+				srcBackupName, srcDiskName, findRecursiveErr = b.findObjectDiskPartRecursive(ctx, backupMetadata, backupTable, part, diskName, requiredMetadata, logger)
 				if findRecursiveErr != nil {
 					return 0, errors.Wrap(findRecursiveErr, "restorePlainDiskParts: findObjectDiskPartRecursive")
 				}
@@ -3329,6 +3327,7 @@ func (b *Backuper) downloadObjectDiskParts(ctx context.Context, backupName strin
 	dbAndTableDir := path.Join(common.TablePathEncode(backupTable.Database), common.TablePathEncode(backupTable.Table))
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	requiredMetadata := newRequiredMetadataCache()
 
 	var err error
 	for diskName, parts := range backupTable.Parts {
@@ -3397,7 +3396,7 @@ func (b *Backuper) downloadObjectDiskParts(ctx context.Context, backupName strin
 				// copy from required backup for required data parts, https://github.com/Altinity/clickhouse-backup/issues/865
 				if part.Required && backupMetadata.RequiredBackup != "" {
 					var findRecursiveErr error
-					srcBackupName, srcDiskName, findRecursiveErr = b.findObjectDiskPartRecursive(ctx, backupMetadata, backupTable, part, diskName, logger)
+					srcBackupName, srcDiskName, findRecursiveErr = b.findObjectDiskPartRecursive(ctx, backupMetadata, backupTable, part, diskName, requiredMetadata, logger)
 					if findRecursiveErr != nil {
 						return 0, errors.Wrap(findRecursiveErr, "findObjectDiskPartRecursive")
 					}
@@ -3581,28 +3580,23 @@ func (b *Backuper) downloadObjectDiskParts(ctx context.Context, backupName strin
 	return size, nil
 }
 
-func (b *Backuper) findObjectDiskPartRecursive(ctx context.Context, backup metadata.BackupMetadata, table metadata.TableMetadata, part metadata.Part, diskName string, logger zerolog.Logger) (string, string, error) {
+func (b *Backuper) findObjectDiskPartRecursive(ctx context.Context, backup metadata.BackupMetadata, table metadata.TableMetadata, part metadata.Part, diskName string, requiredMetadata *requiredMetadataCache, logger zerolog.Logger) (string, string, error) {
 	if !part.Required {
 		return backup.BackupName, diskName, nil
 	}
 	if part.Required && backup.RequiredBackup == "" {
 		return "", "", errors.Errorf("part %s have required flag, in %s but backup.RequiredBackup is empty", part.Name, backup.BackupName)
 	}
-	requiredBackup, err := b.ReadBackupMetadataRemote(ctx, backup.RequiredBackup)
+	requiredBackup, requiredTable, err := b.readRequiredMetadataCached(ctx, requiredMetadata, backup.RequiredBackup, metadata.TableTitle{Database: table.Database, Table: table.Table})
 	if err != nil {
-		return "", "", errors.Wrap(err, "ReadBackupMetadataRemote")
-	}
-	var requiredTable *metadata.TableMetadata
-	requiredTable, err = b.readRequiredTableMetadata(ctx, requiredBackup.BackupName, metadata.TableTitle{Database: table.Database, Table: table.Table})
-	if err != nil {
-		return "", "", errors.Wrap(err, "readRequiredTableMetadata")
+		return "", "", err
 	}
 	// @todo think about add check what if disk type could changed (should already restricted, cause upload seek part in the same disk name)
 	for requiredDiskName, parts := range requiredTable.Parts {
 		for _, requiredPart := range parts {
 			if requiredPart.Name == part.Name {
 				if requiredPart.Required {
-					return b.findObjectDiskPartRecursive(ctx, *requiredBackup, *requiredTable, requiredPart, requiredDiskName, logger)
+					return b.findObjectDiskPartRecursive(ctx, *requiredBackup, *requiredTable, requiredPart, requiredDiskName, requiredMetadata, logger)
 				}
 				return requiredBackup.BackupName, requiredDiskName, nil
 			}
