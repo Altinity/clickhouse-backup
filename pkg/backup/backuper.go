@@ -539,7 +539,33 @@ func (b *Backuper) getEmbeddedBackupSettings(version int) []string {
 	return settings
 }
 
-func (b *Backuper) getEmbeddedBackupLocation(ctx context.Context, backupName string) (string, error) {
+// getEmbeddedBackupS3KeylessLocation returns a credentials-free embedded BACKUP/RESTORE
+// S3 destination for keyless IAM setups, or "" when no role source is configured.
+//   - s3->assume_role_arn (env S3_ASSUME_ROLE_ARN) set: emits
+//     S3('url', extra_credentials(role_arn = 'arn')) so the ClickHouse server assumes that
+//     role itself (STS AssumeRole signed by its ambient identity, or
+//     AssumeRoleWithWebIdentity when the server runs on IRSA). The extra_credentials form of
+//     a BACKUP/RESTORE destination requires ClickHouse 25.9+ (earlier servers only accept
+//     url / url+access_key+secret_key positional forms there).
+//   - otherwise, IRSA environment detected on this process (AWS_ROLE_ARN +
+//     AWS_WEB_IDENTITY_TOKEN_FILE, as injected by the EKS pod identity webhook into every
+//     container of the pod): emits a bare S3('url') so the co-located ClickHouse server
+//     resolves the same web identity on its own.
+func (b *Backuper) getEmbeddedBackupS3KeylessLocation(s3Endpoint, backupName string, version int) (string, error) {
+	if b.cfg.S3.AssumeRoleARN != "" {
+		if version < 25009000 {
+			return "", errors.Errorf("s3->assume_role_arn in embedded mode requires ClickHouse server version 25.9 or newer, got %d", version)
+		}
+		return fmt.Sprintf("S3('%s/%s/', extra_credentials(role_arn = '%s'))", s3Endpoint, backupName, b.cfg.S3.AssumeRoleARN), nil
+	}
+	if os.Getenv("AWS_ROLE_ARN") != "" && os.Getenv("AWS_WEB_IDENTITY_TOKEN_FILE") != "" {
+		log.Info().Msg("embedded backup: no static S3 credentials, using ClickHouse server ambient identity (IRSA detected)")
+		return fmt.Sprintf("S3('%s/%s/')", s3Endpoint, backupName), nil
+	}
+	return "", nil
+}
+
+func (b *Backuper) getEmbeddedBackupLocation(ctx context.Context, backupName string, version int) (string, error) {
 	if b.cfg.ClickHouse.EmbeddedBackupDisk != "" {
 		return fmt.Sprintf("Disk('%s','%s')", b.cfg.ClickHouse.EmbeddedBackupDisk, backupName), nil
 	}
@@ -551,7 +577,17 @@ func (b *Backuper) getEmbeddedBackupLocation(ctx context.Context, backupName str
 		if os.Getenv("AWS_ACCESS_KEY_ID") != "" {
 			return fmt.Sprintf("S3('%s/%s/','%s','%s')", s3Endpoint, backupName, os.Getenv("AWS_ACCESS_KEY_ID"), os.Getenv("AWS_SECRET_ACCESS_KEY")), nil
 		}
-		return "", errors.WithStack(errors.New("provide s3->access_key and s3->secret_key in config to allow embedded backup without `clickhouse->embedded_backup_disk`"))
+		// keyless S3: BACKUP ... TO S3('url') without credentials is accepted by the server,
+		// which then resolves credentials itself (via server <s3> config, environment, IRSA web
+		// identity or instance profile, see S3CredentialsProviderChain in src/IO/S3/Credentials.cpp).
+		location, err := b.getEmbeddedBackupS3KeylessLocation(s3Endpoint, backupName, version)
+		if err != nil {
+			return "", err
+		}
+		if location != "" {
+			return location, nil
+		}
+		return "", errors.WithStack(errors.New("provide s3->access_key and s3->secret_key in config, AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY in environment, s3->assume_role_arn for keyless IAM role access, or run the ClickHouse server with an ambient identity (IRSA: AWS_ROLE_ARN + AWS_WEB_IDENTITY_TOKEN_FILE, or an instance profile) to allow embedded backup without `clickhouse->embedded_backup_disk`"))
 	}
 	if b.cfg.General.RemoteStorage == "gcs" {
 		gcsEndpoint := b.buildEmbeddedLocationGCS(ctx)

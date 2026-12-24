@@ -3908,7 +3908,7 @@ func (b *Backuper) restoreEmbedded(ctx context.Context, backupName string, schem
 	if dataOnly {
 		settings = append(settings, "allow_non_empty_tables=1")
 	}
-	embeddedBackupLocation, err := b.getEmbeddedBackupLocation(ctx, backupName)
+	embeddedBackupLocation, err := b.getEmbeddedBackupLocation(ctx, backupName, version)
 	if err != nil {
 		return errors.Wrap(err, "getEmbeddedBackupLocation")
 	}
