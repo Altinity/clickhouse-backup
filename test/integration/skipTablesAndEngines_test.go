@@ -14,6 +14,8 @@ func TestSkipTablesAndSkipTableEngines(t *testing.T) {
 	env.connectWithWait(t, r, 0*time.Second, 1*time.Second, 1*time.Minute)
 	version, err := env.ch.GetVersion(t.Context())
 	r.NoError(err)
+	//WINDOW VIEW removed in 26.9+
+	hasWindowView := compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.12") >= 0 && compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "26.9") < 0
 	env.queryWithNoError(t, r, "CREATE DATABASE test_skip_tables")
 	env.queryWithNoError(t, r, "CREATE TABLE IF NOT EXISTS test_skip_tables.test_merge_tree (id UInt64, s String) ENGINE=MergeTree() ORDER BY id")
 	env.queryWithNoError(t, r, "CREATE TABLE IF NOT EXISTS test_skip_tables.test_memory (id UInt64) ENGINE=Memory")
@@ -23,7 +25,7 @@ func TestSkipTablesAndSkipTableEngines(t *testing.T) {
 		ctx := env.ch.AnalyzerOffContextIfNecessary(version, query)
 		r.NoError(env.ch.QueryContext(ctx, query))
 	}
-	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.12") >= 0 {
+	if hasWindowView {
 		query := "CREATE WINDOW VIEW IF NOT EXISTS test_skip_tables.test_window_view ENGINE=MergeTree() ORDER BY s AS SELECT count(), s, tumbleStart(w_id) as w_start FROM test_skip_tables.test_merge_tree GROUP BY s, tumble(now(), INTERVAL '5' SECOND) AS w_id"
 		ctx := env.ch.AnalyzerOffContextIfNecessary(version, query)
 		r.NoError(env.ch.QueryContext(ctx, query))
@@ -37,7 +39,7 @@ func TestSkipTablesAndSkipTableEngines(t *testing.T) {
 	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.3") >= 0 && compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "25.11") < 0 {
 		env.DockerExecNoError(r, "clickhouse-backup", "ls", "-la", "/var/lib/clickhouse/backup/skip_table_pattern/metadata/test_skip_tables/test_live_view.json")
 	}
-	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.12") >= 0 {
+	if hasWindowView {
 		env.DockerExecNoError(r, "clickhouse-backup", "ls", "-la", "/var/lib/clickhouse/backup/skip_table_pattern/metadata/test_skip_tables/test_window_view.json")
 	}
 
@@ -49,7 +51,7 @@ func TestSkipTablesAndSkipTableEngines(t *testing.T) {
 	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.3") >= 0 && compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "25.11") < 0 {
 		r.Error(env.DockerExec("clickhouse-backup", "ls", "-la", "/var/lib/clickhouse/backup/skip_engines/metadata/test_skip_tables/test_live_view.json"))
 	}
-	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.12") >= 0 {
+	if hasWindowView {
 		r.Error(env.DockerExec("clickhouse-backup", "ls", "-la", "/var/lib/clickhouse/backup/skip_engines/metadata/test_skip_tables/test_window_view.json"))
 	}
 
@@ -67,7 +69,7 @@ func TestSkipTablesAndSkipTableEngines(t *testing.T) {
 	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.3") >= 0 && compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "25.11") < 0 {
 		env.DockerExecNoError(r, "minio", "ls", "-la", env.minioBackupFSPath(r, "config-s3.yml", "test_skip_full_backup/metadata/test_skip_tables/test_live_view.json"))
 	}
-	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.12") >= 0 {
+	if hasWindowView {
 		env.DockerExecNoError(r, "minio", "ls", "-la", env.minioBackupFSPath(r, "config-s3.yml", "test_skip_full_backup/metadata/test_skip_tables/test_window_view.json"))
 	}
 	env.DockerExecNoError(r, "clickhouse-backup", "bash", "-xec", "clickhouse-backup -c /etc/clickhouse-backup/config-s3.yml delete remote test_skip_full_backup")
@@ -80,7 +82,7 @@ func TestSkipTablesAndSkipTableEngines(t *testing.T) {
 	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.3") >= 0 && compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "25.11") < 0 {
 		r.Error(env.DockerExec("minio", "ls", "-la", env.minioBackupFSPath(r, "config-s3.yml", "test_skip_full_backup/metadata/test_skip_tables/test_live_view.json")))
 	}
-	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.12") >= 0 {
+	if hasWindowView {
 		r.Error(env.DockerExec("minio", "ls", "-la", env.minioBackupFSPath(r, "config-s3.yml", "test_skip_full_backup/metadata/test_skip_tables/test_window_view.json")))
 	}
 	env.DockerExecNoError(r, "clickhouse-backup", "bash", "-xec", "clickhouse-backup -c /etc/clickhouse-backup/config-s3.yml delete remote test_skip_full_backup")
@@ -93,7 +95,7 @@ func TestSkipTablesAndSkipTableEngines(t *testing.T) {
 	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.3") >= 0 && compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "25.11") < 0 {
 		env.DockerExecNoError(r, "minio", "ls", "-la", env.minioBackupFSPath(r, "config-s3.yml", "test_skip_full_backup/metadata/test_skip_tables/test_live_view.json"))
 	}
-	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.12") >= 0 {
+	if hasWindowView {
 		env.DockerExecNoError(r, "minio", "ls", "-la", env.minioBackupFSPath(r, "config-s3.yml", "test_skip_full_backup/metadata/test_skip_tables/test_window_view.json"))
 	}
 
@@ -110,7 +112,7 @@ func TestSkipTablesAndSkipTableEngines(t *testing.T) {
 	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.3") >= 0 && compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "25.11") < 0 {
 		env.DockerExecNoError(r, "clickhouse-backup", "ls", "-la", "/var/lib/clickhouse/backup/test_skip_full_backup/metadata/test_skip_tables/test_live_view.json")
 	}
-	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.12") >= 0 {
+	if hasWindowView {
 		env.DockerExecNoError(r, "clickhouse-backup", "ls", "-la", "/var/lib/clickhouse/backup/test_skip_full_backup/metadata/test_skip_tables/test_window_view.json")
 	}
 	env.DockerExecNoError(r, "clickhouse-backup", "bash", "-xec", "USE_RESUMABLE_STATE=0 clickhouse-backup -c /etc/clickhouse-backup/config-s3.yml delete local test_skip_full_backup")
@@ -123,7 +125,7 @@ func TestSkipTablesAndSkipTableEngines(t *testing.T) {
 	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.3") >= 0 && compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "25.11") < 0 {
 		r.Error(env.DockerExec("clickhouse-backup", "ls", "-la", "/var/lib/clickhouse/backup/test_skip_full_backup/metadata/test_skip_tables/test_live_view.json"))
 	}
-	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.12") >= 0 {
+	if hasWindowView {
 		r.Error(env.DockerExec("clickhouse-backup", "ls", "-la", "/var/lib/clickhouse/backup/test_skip_full_backup/metadata/test_skip_tables/test_window_view.json"))
 	}
 	env.DockerExecNoError(r, "clickhouse-backup", "bash", "-xec", "clickhouse-backup -c /etc/clickhouse-backup/config-s3.yml delete local test_skip_full_backup")
@@ -136,7 +138,7 @@ func TestSkipTablesAndSkipTableEngines(t *testing.T) {
 	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.3") >= 0 && compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "25.11") < 0 {
 		env.DockerExecNoError(r, "clickhouse-backup", "ls", "-la", "/var/lib/clickhouse/backup/test_skip_full_backup/metadata/test_skip_tables/test_live_view.json")
 	}
-	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.12") >= 0 {
+	if hasWindowView {
 		env.DockerExecNoError(r, "clickhouse-backup", "ls", "-la", "/var/lib/clickhouse/backup/test_skip_full_backup/metadata/test_skip_tables/test_window_view.json")
 	}
 
@@ -150,10 +152,10 @@ func TestSkipTablesAndSkipTableEngines(t *testing.T) {
 	}, 0)
 	r.NoError(env.ch.SelectContext(t.Context(), &result, "SELECT name FROM system.tables WHERE database='test_skip_tables'"))
 	expectedTables := 3
-	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.3") >= 0 {
+	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.3") >= 0 && compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "25.11") < 0 {
 		expectedTables = 4
 	}
-	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.12") >= 0 {
+	if hasWindowView {
 		expectedTables = 6
 	}
 	//*.inner.target.* for WINDOW VIEW created only after 22.6
@@ -180,7 +182,7 @@ func TestSkipTablesAndSkipTableEngines(t *testing.T) {
 		Name string `ch:"name"`
 	}, 0)
 	expectedTables = 2
-	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.12") >= 0 {
+	if hasWindowView {
 		expectedTables = 3
 	}
 	r.NoError(env.ch.Select(&result, "SELECT name FROM system.tables WHERE database='test_skip_tables' AND engine='MergeTree'"))
@@ -199,10 +201,10 @@ func TestSkipTablesAndSkipTableEngines(t *testing.T) {
 	}, 0)
 	r.NoError(env.ch.SelectContext(t.Context(), &result, "SELECT name FROM system.tables WHERE database='test_skip_tables'"))
 	expectedTables = 4
-	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.3") >= 0 {
+	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.3") >= 0 && compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "25.11") < 0 {
 		expectedTables = 5
 	}
-	if compareVersion(os.Getenv("CLICKHOUSE_VERSION"), "21.12") >= 0 {
+	if hasWindowView {
 		expectedTables = 7
 	}
 	//*.inner.target.* for WINDOW VIEW created only after 22.6
