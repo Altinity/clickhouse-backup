@@ -397,6 +397,9 @@ func MoveShadowToBackup(shadowPath, backupPartsPath string, partitionsBackupMap 
 		}
 	}
 	walkErr := filepath.Walk(shadowPath, func(filePath string, info os.FileInfo, err error) error {
+		if err != nil {
+			return errors.Wrapf(err, "filepath.Walk %s", filePath)
+		}
 		// fix https://github.com/Altinity/clickhouse-backup/issues/826
 		if strings.Contains(info.Name(), "frozen_metadata.txt") {
 			return nil

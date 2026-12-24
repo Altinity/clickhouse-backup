@@ -893,7 +893,10 @@ func (b *Backuper) uploadTableData(ctx context.Context, backupName string, delet
 							// https://github.com/Altinity/clickhouse-backup/issues/1569
 							if !deleteSource && b.fileManifest != nil {
 								if b.cfg.General.UploadByPart {
-									partFiles = b.walkPartFiles(backupPath, partSuffix, table.Database, table.Table, skipProjections)
+									var walkErr error
+									if partFiles, walkErr = b.walkPartFiles(backupPath, partSuffix, table.Database, table.Table, skipProjections); walkErr != nil {
+										return walkErr
+									}
 								}
 								b.recordUploadedFiles(backupName, remotePath, partFiles)
 							}
@@ -901,7 +904,10 @@ func (b *Backuper) uploadTableData(ctx context.Context, backupName string, delet
 						}
 					}
 					if b.cfg.General.UploadByPart {
-						partFiles = b.walkPartFiles(backupPath, partSuffix, table.Database, table.Table, skipProjections)
+						var walkErr error
+						if partFiles, walkErr = b.walkPartFiles(backupPath, partSuffix, table.Database, table.Table, skipProjections); walkErr != nil {
+							return walkErr
+						}
 					}
 					log.Debug().Msgf("start upload %d files to %s", len(partFiles), remotePath)
 					var uploadPathBytes int64
@@ -951,7 +957,10 @@ func (b *Backuper) uploadTableData(ctx context.Context, backupName string, delet
 						}
 					}
 					if b.cfg.General.UploadByPart {
-						localFiles = b.walkPartFiles(backupPath, partSuffix, table.Database, table.Table, skipProjections)
+						var walkErr error
+						if localFiles, walkErr = b.walkPartFiles(backupPath, partSuffix, table.Database, table.Table, skipProjections); walkErr != nil {
+							return walkErr
+						}
 					}
 					log.Debug().Msgf("start upload %d files to %s", len(localFiles), remoteDataFile)
 					retry := retrier.New(retrier.ExponentialBackoff(b.cfg.General.RetriesOnFailure, common.AddRandomJitter(b.cfg.General.RetriesDuration, b.cfg.General.RetriesJitter)), b)
@@ -1239,8 +1248,9 @@ func (b *Backuper) splitFilesByName(parts []metadata.Part) []metadata.SplitPartF
 	return result
 }
 
-// walkPartFiles lists regular files of one part relative to basePath
-func (b *Backuper) walkPartFiles(basePath, partName, database, table string, skipProjections []string) []string {
+// walkPartFiles lists regular files of one part relative to basePath, a missing or unreadable part directory is an error,
+// otherwise upload stores an empty or truncated part
+func (b *Backuper) walkPartFiles(basePath, partName, database, table string, skipProjections []string) ([]string, error) {
 	var files []string
 	partPath := path.Join(basePath, partName)
 	err := filepath.Walk(partPath, func(filePath string, info os.FileInfo, err error) error {
@@ -1260,9 +1270,9 @@ func (b *Backuper) walkPartFiles(basePath, partName, database, table string, ski
 		return nil
 	})
 	if err != nil {
-		log.Warn().Msgf("filepath.Walk return error: %v", err)
+		return nil, errors.Wrapf(err, "filepath.Walk %s", partPath)
 	}
-	return files
+	return files, nil
 }
 
 func (b *Backuper) splitFilesBySize(basePath string, parts []metadata.Part, database, table string, skipProjections []string) ([]metadata.SplitPartFiles, error) {
@@ -1302,7 +1312,7 @@ func (b *Backuper) splitFilesBySize(basePath string, parts []metadata.Part, data
 			return nil
 		})
 		if err != nil {
-			log.Warn().Msgf("filepath.Walk return error: %v", err)
+			return nil, errors.Wrapf(err, "filepath.Walk %s", partPath)
 		}
 	}
 	if len(files) > 0 {

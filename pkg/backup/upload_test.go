@@ -48,16 +48,40 @@ func TestWalkPartFiles(t *testing.T) {
 	makePartDir(t, basePath, "20260102_2_2_0", "checksums.txt", "col1.bin")
 	b := &Backuper{}
 
-	files := b.walkPartFiles(basePath, "20260101_1_1_0", "db", "table", nil)
+	files, err := b.walkPartFiles(basePath, "20260101_1_1_0", "db", "table", nil)
+	require.NoError(t, err)
 	require.ElementsMatch(t, []string{
 		"/20260101_1_1_0/checksums.txt", "/20260101_1_1_0/col1.bin", "/20260101_1_1_0/col1.cmrk2",
 		"/20260101_1_1_0/p1.proj/col1.bin", "/20260101_1_1_0/p1.proj/checksums.txt",
 	}, files, "only files of the requested part, relative to basePath")
 
-	files = b.walkPartFiles(basePath, "20260101_1_1_0", "db", "table", []string{"db.table:p1"})
+	files, err = b.walkPartFiles(basePath, "20260101_1_1_0", "db", "table", []string{"db.table:p1"})
+	require.NoError(t, err)
 	require.ElementsMatch(t, []string{"/20260101_1_1_0/checksums.txt", "/20260101_1_1_0/col1.bin", "/20260101_1_1_0/col1.cmrk2"}, files, "skipProjections still applied")
+}
 
-	require.Empty(t, b.walkPartFiles(basePath, "not_exists", "db", "table", nil))
+// a part directory removed after create (for example by backups_to_keep_local of a concurrent create) must fail upload,
+// previously the Walk error was only logged and an empty archive was uploaded
+func TestWalkPartFilesMissingPartReturnsError(t *testing.T) {
+	basePath := t.TempDir()
+	b := &Backuper{}
+	files, err := b.walkPartFiles(basePath, "not_exists", "db", "table", nil)
+	require.Error(t, err)
+	require.True(t, os.IsNotExist(errors.Cause(err)), "unexpected error: %v", err)
+	require.Contains(t, err.Error(), path.Join(basePath, "not_exists"))
+	require.Empty(t, files)
+}
+
+func TestSplitFilesBySizeMissingPartReturnsError(t *testing.T) {
+	basePath := t.TempDir()
+	makePartDir(t, basePath, "20260101_1_1_0", "checksums.txt", "col1.bin")
+	b := &Backuper{cfg: &config.Config{General: config.GeneralConfig{UploadByPart: false, MaxFileSize: 1024 * 1024}}}
+	parts := []metadata.Part{{Name: "20260101_1_1_0"}, {Name: "20260102_2_2_0"}}
+	split, err := b.splitPartFiles(basePath, parts, "db", "table", nil)
+	require.Error(t, err)
+	require.True(t, os.IsNotExist(errors.Cause(err)), "unexpected error: %v", err)
+	require.Contains(t, err.Error(), path.Join(basePath, "20260102_2_2_0"))
+	require.Nil(t, split)
 }
 
 // whole-table list (old behavior) vs one part at a time (new behavior), reported via -v
@@ -83,7 +107,9 @@ func TestWalkPartFilesMemory(t *testing.T) {
 	base := heapInuse()
 	whole := make([][]string, 0, partsCount)
 	for _, p := range parts {
-		whole = append(whole, b.walkPartFiles(basePath, p.Name, "db", "table", nil))
+		files, err := b.walkPartFiles(basePath, p.Name, "db", "table", nil)
+		require.NoError(t, err)
+		whole = append(whole, files)
 	}
 	wholeTable := heapInuse() - base
 	require.Len(t, whole, partsCount)
@@ -91,7 +117,8 @@ func TestWalkPartFilesMemory(t *testing.T) {
 	base = heapInuse()
 	var maxOnePart uint64
 	for _, p := range parts {
-		files := b.walkPartFiles(basePath, p.Name, "db", "table", nil)
+		files, err := b.walkPartFiles(basePath, p.Name, "db", "table", nil)
+		require.NoError(t, err)
 		if inuse := heapInuse() - base; inuse > maxOnePart {
 			maxOnePart = inuse
 		}

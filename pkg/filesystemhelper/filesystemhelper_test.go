@@ -4,11 +4,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Altinity/clickhouse-backup/v2/pkg/clickhouse"
 	"github.com/Altinity/clickhouse-backup/v2/pkg/common"
 	"github.com/Altinity/clickhouse-backup/v2/pkg/metadata"
+
+	"github.com/pkg/errors"
 )
 
 func TestIsSkipProjections(t *testing.T) {
@@ -191,6 +194,31 @@ func TestMoveShadowToBackupRequiredPartChecksums(t *testing.T) {
 	}
 	if len(checksums) != 1 || checksums["all_1_1_0"] != expected {
 		t.Fatalf("expected checksums only for all_1_1_0=%d, got %v", expected, checksums)
+	}
+}
+
+// an unreadable part directory must fail MoveShadowToBackup, previously the Walk callback ignored err,
+// created an empty part in the backup and dereferenced a possibly nil info
+func TestMoveShadowToBackupWalkError(t *testing.T) {
+	shadowPath := t.TempDir()
+	partPath := filepath.Join(shadowPath, "store", "abc", "abcdef", "all_1_1_0")
+	if err := os.MkdirAll(partPath, 0750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(partPath, "checksums.txt"), []byte("checksums"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(partPath, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(partPath, 0750) })
+	disk := clickhouse.Disk{Name: "default", Type: "local"}
+	parts, _, _, err := MoveShadowToBackup(shadowPath, t.TempDir(), nil, &clickhouse.Table{Database: "db", Name: "table"}, metadata.TableMetadata{}, disk, nil, 25008000, false)
+	if err == nil {
+		t.Fatalf("expected error for unreadable part directory, got parts %v", parts)
+	}
+	if !os.IsPermission(errors.Cause(err)) || !strings.Contains(err.Error(), partPath) {
+		t.Fatalf("expected permission error with path %s, got %v", partPath, err)
 	}
 }
 
