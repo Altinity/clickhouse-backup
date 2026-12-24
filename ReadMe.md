@@ -565,6 +565,25 @@ api:
 
 ```
 
+## Kubernetes secrets references
+
+Any string parameter in the config file (and in environment variables / `--env` overrides) can reference a Kubernetes Secret instead of holding a literal value:
+
+```yaml
+clickhouse:
+  username: kubernetes/clickhouse-credentials/username
+  password: kubernetes/clickhouse-credentials/password
+```
+
+Syntax: `kubernetes/secretName/keyName` (secret is looked up in the pod's own namespace) or `kubernetes/namespace/secretName/keyName`. The value is taken from the secret's `data` field (or `stringData`) and applied to the config verbatim, without trimming trailing newlines. The `kubernetes/` prefix is reserved in config string values: a value that starts with it must be a valid reference, otherwise config loading fails.
+
+Notes:
+- clickhouse-backup resolves references on every config load and reload (`server` and `watch` re-read the secret on their reload interval, so rotated credentials are picked up automatically). Map and slice config parameters are not scanned.
+- In-cluster credentials are used automatically (`rest.InClusterConfig`); outside the cluster the standard kubeconfig loading rules apply. The default namespace is `$POD_NAMESPACE`, then the service account namespace file, then `default`. The API requires `get` permission on `secrets` in the referenced namespaces.
+- If the secret can't be fetched, config loading fails and running long-lived commands keep their previous config; the kubernetes client is initialized with a 10 second timeout.
+- The kubernetes client is created lazily: configs without secret references never contact the API server, and the feature adds no runtime cost for them.
+- `clickhouse-backup print-config` prints resolved secret values (as it already does for inline passwords).
+
 ## Concurrency, CPU and Memory usage recommendation
 
 `upload_concurrency` and `download_concurrency` define how many parallel download / upload go-routines will start independently of the remote storage type.
