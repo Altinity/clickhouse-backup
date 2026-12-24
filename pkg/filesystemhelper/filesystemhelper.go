@@ -387,6 +387,15 @@ func MoveShadowToBackup(shadowPath, backupPartsPath string, partitionsBackupMap 
 		checksums[partName] = c
 		return nil
 	}
+	// part names of the diff backup and of already added parts, to avoid quadratic scan for each file
+	var diffPartNames map[string]struct{}
+	partNames := make(map[string]struct{})
+	if tableDiffFromRemote.Database != "" && tableDiffFromRemote.Table != "" && len(tableDiffFromRemote.Parts) > 0 && len(tableDiffFromRemote.Parts[disk.Name]) > 0 {
+		diffPartNames = make(map[string]struct{}, len(tableDiffFromRemote.Parts[disk.Name]))
+		for _, diffPart := range tableDiffFromRemote.Parts[disk.Name] {
+			diffPartNames[diffPart.Name] = struct{}{}
+		}
+	}
 	walkErr := filepath.Walk(shadowPath, func(filePath string, info os.FileInfo, err error) error {
 		if err != nil {
 			return errors.Wrapf(err, "filepath.Walk %s", filePath)
@@ -416,8 +425,8 @@ func MoveShadowToBackup(shadowPath, backupPartsPath string, partitionsBackupMap 
 			return nil
 		}
 		var isRequiredPartFound, partExists bool
-		if tableDiffFromRemote.Database != "" && tableDiffFromRemote.Table != "" && len(tableDiffFromRemote.Parts) > 0 && len(tableDiffFromRemote.Parts[disk.Name]) > 0 {
-			parts, isRequiredPartFound, partExists = addRequiredPartIfNotExists(parts, pathParts[3], tableDiffFromRemote, disk)
+		if diffPartNames != nil {
+			parts, isRequiredPartFound, partExists = addRequiredPartIfNotExists(parts, partNames, diffPartNames, pathParts[3])
 			if isRequiredPartFound && !partExists {
 				// diff backups created by v2.6.x and earlier have only checksums, without hash_of_all_files,
 				// calculate checksums anyway to compare the part content with them
@@ -441,6 +450,7 @@ func MoveShadowToBackup(shadowPath, backupPartsPath string, partitionsBackupMap 
 				parts = append(parts, metadata.Part{
 					Name: pathParts[3],
 				})
+				partNames[pathParts[3]] = struct{}{}
 				if err := calcChecksums(pathParts[3], filePath, false); err != nil {
 					return errors.Wrap(err, "calcChecksums")
 				}
@@ -608,31 +618,31 @@ func IsSkipProjections(skipProjections []string, relativePath string) bool {
 	return false
 }
 
-func addRequiredPartIfNotExists(parts []metadata.Part, relativePath string, tableDiffFromRemote metadata.TableMetadata, disk clickhouse.Disk) ([]metadata.Part, bool, bool) {
-	isRequiredPartFound := false
-	exists := false
-	for _, diffPart := range tableDiffFromRemote.Parts[disk.Name] {
-		if diffPart.Name == relativePath || strings.HasPrefix(relativePath, diffPart.Name+"/") {
-			isRequiredPartFound = true
-			break
-		}
+func addRequiredPartIfNotExists(parts []metadata.Part, partNames, diffPartNames map[string]struct{}, relativePath string) ([]metadata.Part, bool, bool) {
+	if !hasPathOrParentIn(diffPartNames, relativePath) {
+		return parts, false, false
 	}
-	if isRequiredPartFound {
-		for _, p := range parts {
-			if p.Name == relativePath || strings.HasPrefix(relativePath, p.Name+"/") {
-				exists = true
-				break
+	if hasPathOrParentIn(partNames, relativePath) {
+		return parts, true, true
+	}
+	partNames[relativePath] = struct{}{}
+	return append(parts, metadata.Part{Name: relativePath, Required: true}), true, false
+}
+
+// hasPathOrParentIn returns true when names contains relativePath or any of its parent paths,
+// a map lookup per path segment instead of scanning all parts for each file
+func hasPathOrParentIn(names map[string]struct{}, relativePath string) bool {
+	if _, exists := names[relativePath]; exists {
+		return true
+	}
+	for i := range relativePath {
+		if relativePath[i] == '/' {
+			if _, exists := names[relativePath[:i]]; exists {
+				return true
 			}
 		}
-		if !exists {
-			parts = append(parts, metadata.Part{
-				Name:     relativePath,
-				Required: true,
-			})
-		}
 	}
-
-	return parts, isRequiredPartFound, exists
+	return false
 }
 
 func IsDuplicatedParts(part1, part2 string) error {

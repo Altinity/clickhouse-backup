@@ -8,7 +8,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/Altinity/clickhouse-backup/v2/pkg/clickhouse"
 	"github.com/Altinity/clickhouse-backup/v2/pkg/common"
@@ -22,190 +21,88 @@ import (
 var replicatedMergeTreeRE = regexp.MustCompile(`(?m)Replicated(MergeTree|ReplacingMergeTree|SummingMergeTree|AggregatingMergeTree|CollapsingMergeTree|VersionedCollapsingMergeTree|GraphiteMergeTree)\s*\(('[^']+'\s*,\s*'[^']+'(\s*,\s*|.*?)([^)]*)|)\)(.*)`)
 var uuidRE = regexp.MustCompile(`UUID '[^']+'`)
 
-func scanOuterParens(s string) (matchingOuter bool, balance int) {
-	depth := 0
-	closedBeforeEnd := false
-	var quoteChar rune
-	escaped := false
-	for i, ch := range s {
-		if quoteChar != 0 {
-			if !escaped && ch == '\\' {
-				escaped = true
-				continue
-			}
-			if !escaped && ch == quoteChar {
-				quoteChar = 0
-			}
-			escaped = false
-			continue
-		}
-		switch ch {
-		case '\'', '"', '`':
-			quoteChar = ch
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth == 0 && i < len(s)-1 {
-				closedBeforeEnd = true
-			}
-		}
-	}
-	matching := len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' && depth == 0 && quoteChar == 0 && !closedBeforeEnd
-	return matching, depth
-}
-
-func scanPartitionValueOuterParens(s string) (matchingOuter bool, balance int) {
-	depth := 0
-	closedBeforeEnd := false
-	inQuote := false
-	escaped := false
-	tokenStart := true
-
-	for i := 0; i < len(s); {
-		ch, size := utf8.DecodeRuneInString(s[i:])
-		next := i + size
-		if inQuote {
-			if !escaped && ch == '\\' {
-				escaped = true
-				i = next
-				continue
-			}
-			if !escaped && ch == '\'' {
-				if next < len(s) && s[next] == '\'' {
-					i = next + 1
-					continue
+// scanUnquoted calls fn for each byte of s outside quoted strings and identifiers ('...', "...", `...` with \ and doubled
+// quote escapes), a quote right after a letter, a digit or _ is literal (O'Reilly), fn returns false to stop the scan.
+// Bytes are not decoded, a String partition value may be not valid UTF-8
+func scanUnquoted(s string, fn func(i int) bool) {
+	for i := 0; i < len(s); i++ {
+		if q := s[i]; (q == '\'' || q == '"' || q == '`') && (i == 0 || !isWordByte(s[i-1])) {
+			for i++; i < len(s); i++ {
+				if s[i] == '\\' {
+					i++
+				} else if s[i] == q {
+					if i+1 >= len(s) || s[i+1] != q {
+						break
+					}
+					i++
 				}
-				inQuote = false
-				tokenStart = false
 			}
-			escaped = false
-			i = next
 			continue
 		}
-		switch ch {
-		case '\'':
-			if tokenStart {
-				inQuote = true
-			}
-			tokenStart = false
-		case '(':
-			depth++
-			tokenStart = true
-		case ')':
-			depth--
-			tokenStart = false
-			if depth == 0 && next < len(s) {
-				closedBeforeEnd = true
-			}
-		case ',':
-			tokenStart = true
-		case ' ', '\t', '\n', '\r':
-			// Keep tokenStart unchanged across leading whitespace.
-		default:
-			tokenStart = false
+		if !fn(i) {
+			return
 		}
-		i = next
 	}
-	matching := len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' && depth == 0 && !inQuote && !closedBeforeEnd
-	return matching, depth
 }
 
-func splitPartitionValues(s string) []string {
-	var components []string
-	var current strings.Builder
-	depth := 0
-	inQuote := false
-	escaped := false
-	tokenStart := true
-	sawComma := false
-
-	for i := 0; i < len(s); {
-		ch, size := utf8.DecodeRuneInString(s[i:])
-		next := i + size
-		if inQuote {
-			if !escaped && ch == '\\' {
-				escaped = true
-				current.WriteRune(ch)
-				i = next
-				continue
-			}
-			if !escaped && ch == '\'' {
-				if next < len(s) && s[next] == '\'' {
-					current.WriteString("''")
-					i = next + 1
-					continue
-				}
-				inQuote = false
-				tokenStart = false
-			}
-			escaped = false
-			current.WriteRune(ch)
-			i = next
-			continue
-		}
-		switch ch {
-		case '\'':
-			if tokenStart {
-				inQuote = true
-			}
-			tokenStart = false
-			current.WriteRune(ch)
-		case '(':
-			depth++
-			tokenStart = true
-			current.WriteRune(ch)
-		case ')':
-			depth--
-			tokenStart = false
-			current.WriteRune(ch)
-		case ',':
-			if depth == 0 {
-				components = append(components, strings.TrimSpace(current.String()))
-				current.Reset()
-				sawComma = true
-				tokenStart = true
-			} else {
-				tokenStart = true
-				current.WriteRune(ch)
-			}
-		case ' ', '\t', '\n', '\r':
-			current.WriteRune(ch)
-		default:
-			tokenStart = false
-			current.WriteRune(ch)
-		}
-		i = next
-	}
-
-	if current.Len() > 0 || sawComma {
-		components = append(components, strings.TrimSpace(current.String()))
-	}
-
-	return components
+func isWordByte(c byte) bool {
+	return c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 0x80
 }
 
-func splitAndParsePartition(partition string) []interface{} {
-	s := strings.TrimSpace(partition)
-	matching, balance := scanPartitionValueOuterParens(s)
-	if matching {
+// splitUnquoted splits s by commas outside quotes, and outside parentheses when nested is true
+func splitUnquoted(s string, nested bool) []string {
+	var items []string
+	start, depth := 0, 0
+	scanUnquoted(s, func(i int) bool {
+		switch {
+		case nested && s[i] == '(':
+			depth++
+		case nested && s[i] == ')':
+			depth--
+		case s[i] == ',' && depth == 0:
+			items = append(items, strings.TrimSpace(s[start:i]))
+			start = i + 1
+		}
+		return true
+	})
+	return append(items, strings.TrimSpace(s[start:]))
+}
+
+// trimOuterParens "(1,'a')" -> "1,'a'"
+func trimOuterParens(s string) string {
+	s = strings.TrimSpace(s)
+	for len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' {
 		s = strings.TrimSpace(s[1 : len(s)-1])
-	} else if balance > 0 {
-		if after, ok := strings.CutPrefix(s, "("); ok {
-			s = strings.TrimSpace(after)
-		}
-	} else if balance < 0 {
-		if before, ok := strings.CutSuffix(s, ")"); ok {
-			s = strings.TrimSpace(before)
-		}
 	}
-	if s == "" {
-		return []interface{}{""}
-	}
-	values := splitPartitionValues(s)
+	return s
+}
+
+// splitPartitionTuples splits a --partitions value "(1,'a'),(2,'b')" or "((1,'a'),(2,'b'))" into "1,'a'" and "2,'b'",
+// "),(" inside a quoted value is kept, parentheses inside a value are literal
+func splitPartitionTuples(s string) []string {
+	s = trimOuterParens(s)
+	var tuples []string
+	start := 0
+	scanUnquoted(s, func(i int) bool {
+		if s[i] != ')' {
+			return true
+		}
+		if rest := strings.TrimLeft(s[i+1:], " \t\r\n"); strings.HasPrefix(rest, ",") {
+			if rest = strings.TrimLeft(rest[1:], " \t\r\n"); strings.HasPrefix(rest, "(") {
+				tuples = append(tuples, strings.TrimSpace(s[start:i]))
+				start = len(s) - len(rest) + 1
+			}
+		}
+		return true
+	})
+	return append(tuples, strings.TrimSpace(s[start:]))
+}
+
+// splitAndParsePartition parses values of one tuple returned by splitPartitionTuples
+func splitAndParsePartition(partition string) []interface{} {
+	values := splitUnquoted(partition, false)
 	parsedValues := make([]interface{}, len(values))
 	for i, v := range values {
-		v = strings.TrimSpace(v)
 		if len(v) >= 2 && strings.HasPrefix(v, "'") && strings.HasSuffix(v, "'") {
 			v = v[1 : len(v)-1]
 		}
@@ -231,62 +128,24 @@ var FieldsNamesRE = regexp.MustCompile("(?i)\\w+|`[^`]+`\\.`[^`]+`|\"[^\"]+\"")
 func extractPartitionComponents(partitionExpr string) []string {
 	partitionExpr = strings.TrimSpace(partitionExpr)
 	log.Debug().Msgf("extractPartitionComponents(partitionExpr=%s)", partitionExpr)
-	if matching, _ := scanOuterParens(partitionExpr); matching {
-		inner := strings.TrimSpace(partitionExpr[1 : len(partitionExpr)-1])
-		return splitPartitionTuple(inner)
-	}
-	return []string{partitionExpr}
-}
-
-func splitPartitionTuple(s string) []string {
-	var components []string
-	var current strings.Builder
-	depth := 0
-	var quoteChar rune
-	escaped := false
-
-	for _, ch := range s {
-		if quoteChar != 0 {
-			if !escaped && ch == '\\' {
-				escaped = true
-				current.WriteRune(ch)
-				continue
-			}
-			if !escaped && ch == quoteChar {
-				quoteChar = 0
-			}
-			escaped = false
-			current.WriteRune(ch)
-			continue
-		}
-		switch ch {
-		case '\'', '"', '`':
-			quoteChar = ch
-			current.WriteRune(ch)
+	// unwrap only "(a, b)", not "(x % 4) + intDiv(y, 10)"
+	closeIndex, depth := -1, 0
+	scanUnquoted(partitionExpr, func(i int) bool {
+		switch partitionExpr[i] {
 		case '(':
 			depth++
-			current.WriteRune(ch)
 		case ')':
-			depth--
-			current.WriteRune(ch)
-		case ',':
-			if depth == 0 {
-				// Top-level comma, split here
-				components = append(components, strings.TrimSpace(current.String()))
-				current.Reset()
-			} else {
-				current.WriteRune(ch)
+			if depth--; depth == 0 {
+				closeIndex = i
+				return false
 			}
-		default:
-			current.WriteRune(ch)
 		}
+		return true
+	})
+	if strings.HasPrefix(partitionExpr, "(") && closeIndex == len(partitionExpr)-1 {
+		return splitUnquoted(partitionExpr[1:closeIndex], true)
 	}
-
-	if current.Len() > 0 {
-		components = append(components, strings.TrimSpace(current.String()))
-	}
-
-	return components
+	return []string{partitionExpr}
 }
 
 func extractPartitionByFieldNames(s string) []struct {
@@ -307,6 +166,7 @@ func extractPartitionByFieldNames(s string) []struct {
 	return columns
 }
 
+// GetPartitionIdAndName partition is one tuple, with or without outer parentheses: "(1,'a')", "1,'a'"
 func GetPartitionIdAndName(ctx context.Context, ch *clickhouse.ClickHouse, database, table, createQuery, partition string) (string, string, error) {
 	if !strings.Contains(createQuery, "MergeTree") || !PartitionByRE.MatchString(createQuery) {
 		return "", "", nil
@@ -317,6 +177,7 @@ func GetPartitionIdAndName(ctx context.Context, ch *clickhouse.ClickHouse, datab
 		return "", "", nil
 	}
 	partitionExpr := ExtractPartitionByExpr(createQuery)
+	partition = trimOuterParens(partition)
 
 	version, err := ch.GetVersion(ctx)
 	if err != nil {
@@ -638,8 +499,6 @@ func dropPartitionIdTable(ch *clickhouse.ClickHouse, database string, partitionI
 	return nil
 }
 
-var partitionTupleRE = regexp.MustCompile(`\)\s*,\s*\(`)
-
 // ConvertPartitionsToIdsMapAndNamesList - get partitions from CLI/API params and convert it for NameList and IdMap for each table
 func ConvertPartitionsToIdsMapAndNamesList(ctx context.Context, ch *clickhouse.ClickHouse, tablesFromClickHouse []clickhouse.Table, tablesFromMetadata []*metadata.TableMetadata, partitions []string) (map[metadata.TableTitle]common.EmptyMap, map[metadata.TableTitle][]string, error) {
 	partitionsIdMap := map[metadata.TableTitle]common.EmptyMap{}
@@ -659,14 +518,21 @@ func ConvertPartitionsToIdsMapAndNamesList(ctx context.Context, ch *clickhouse.C
 		partitionArg = strings.Trim(partitionArg, " \t")
 		tablePattern := "*.*"
 		// when PARTITION BY is table specific, https://github.com/Altinity/clickhouse-backup/issues/916
-		if tablePatternDelimiterIndex := strings.Index(partitionArg, ":"); tablePatternDelimiterIndex != -1 {
+		// ":" inside a tuple or a quoted value is not a delimiter, for example in a DateTime value
+		tablePatternDelimiterIndex := -1
+		scanUnquoted(partitionArg, func(i int) bool {
+			if partitionArg[i] == ':' {
+				tablePatternDelimiterIndex = i
+			}
+			return partitionArg[i] != ':' && partitionArg[i] != '('
+		})
+		if tablePatternDelimiterIndex != -1 {
 			tablePattern = partitionArg[:tablePatternDelimiterIndex]
 			partitionArg = partitionArg[tablePatternDelimiterIndex+1:]
 		}
 		// when PARTITION BY clause return partition_id field as hash, https://github.com/Altinity/clickhouse-backup/issues/602
-		if after, ok := strings.CutPrefix(partitionArg, "("); ok {
-			partitionArg = strings.TrimSuffix(after, ")")
-			for _, partitionTuple := range partitionTupleRE.Split(partitionArg, -1) {
+		if strings.HasPrefix(partitionArg, "(") {
+			for _, partitionTuple := range splitPartitionTuples(partitionArg) {
 				for _, t := range tablesFromClickHouse {
 					createIdMapAndNameListIfNotExists(t.Database, t.Name, partitionsIdMap, partitionsNameList)
 					// skipped tables (skip_tables, e.g. system.*) are not backed up, don't resolve partition_id for them, https://github.com/Altinity/clickhouse-backup/issues/1547
