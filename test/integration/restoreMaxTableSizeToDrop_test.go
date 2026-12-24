@@ -62,6 +62,10 @@ func TestRestoreRmOverMaxTableSizeToDrop(t *testing.T) {
 		r.NoError(env.ch.SelectSingleRowNoCtx(&rows, "SELECT count() FROM "+dbName+"."+table))
 		r.Equal(uint64(10), rows, "%s.%s", dbName, table)
 	}
+	// restore --rm shall not leave flags/force_drop_table, otherwise the next DROP ignores max_table_size_to_drop
+	err := env.ch.Query("DROP TABLE " + dbName + ".t1")
+	r.Error(err)
+	r.Contains(err.Error(), "code: 359")
 
 	env.queryWithNoError(t, r, "DROP DATABASE "+dbName+" SYNC SETTINGS max_table_size_to_drop=0")
 	env.DockerExecNoError(r, "clickhouse-backup", "clickhouse-backup", "-c", "/etc/clickhouse-backup/config-s3.yml", "delete", "local", backupName)
