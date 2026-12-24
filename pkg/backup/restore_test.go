@@ -478,3 +478,33 @@ func TestDropDatabaseQuery(t *testing.T) {
 		})
 	}
 }
+
+// ClickHouse 26.12 rejects `ATTACH MATERIALIZED VIEW ... TO INNER UUID`, so such views shall be restored before their inner tables
+func TestInnerTablesOfViews(t *testing.T) {
+	const viewUUID, innerUUID = "8b9b557a-f777-4b69-8279-7f37cf23a414", "0a961bf7-b296-47de-a21e-7f0f57ed672a"
+	table := func(name, query string) *metadata.TableMetadata {
+		return &metadata.TableMetadata{Database: "db", Table: name, Query: query}
+	}
+	tables := ListOfTables{
+		// the inner table goes first, as without `--rm`
+		table(".inner_id."+viewUUID, "CREATE TABLE db.`.inner_id."+viewUUID+"` UUID '"+innerUUID+"' (`v` UInt64) ENGINE = MergeTree ORDER BY v"),
+		table("mv", "ATTACH MATERIALIZED VIEW db.mv UUID '"+viewUUID+"' TO INNER UUID '"+innerUUID+"' (`v` UInt64) ENGINE = MergeTree ORDER BY v AS SELECT v FROM db.src"),
+		// refreshable view has no `TO INNER UUID`
+		table(".inner_id."+innerUUID, "CREATE TABLE db.`.inner_id."+innerUUID+"` (`v` UInt64) ENGINE = MergeTree ORDER BY v"),
+		table("mv_refresh", "ATTACH MATERIALIZED VIEW db.mv_refresh UUID '"+innerUUID+"' REFRESH EVERY 1 HOUR (`v` UInt64) ENGINE = MergeTree ORDER BY v AS SELECT v FROM db.src"),
+		// `ENGINE=Ordinary` database has no UUID
+		table(".inner.mv_ordinary", "CREATE TABLE db.`.inner.mv_ordinary` (`v` UInt64) ENGINE = MergeTree ORDER BY v"),
+		table("mv_ordinary", "CREATE MATERIALIZED VIEW db.mv_ordinary (`v` UInt64) ENGINE = MergeTree ORDER BY v AS SELECT v FROM db.src"),
+		table("mv_to", "ATTACH MATERIALIZED VIEW db.mv_to UUID '11111111-1111-1111-1111-111111111111' TO db.dst (`v` UInt64) AS SELECT v FROM db.src"),
+		table("dst", "CREATE TABLE db.dst (`v` UInt64) ENGINE = MergeTree ORDER BY v"),
+	}
+	databaseEngines := map[string]string{"db": "Atomic"}
+
+	assert.Equal(t, map[metadata.TableTitle]bool{
+		{Database: "db", Table: ".inner_id." + viewUUID}:  false,
+		{Database: "db", Table: ".inner_id." + innerUUID}: false,
+		{Database: "db", Table: ".inner.mv_ordinary"}:     false,
+	}, innerTablesOfViews(tables, databaseEngines, 26012000))
+	assert.Empty(t, innerTablesOfViews(tables, databaseEngines, 26008000), "ATTACH works before 26.12")
+	assert.Empty(t, innerTablesOfViews(tables, map[string]string{"db": "Replicated('/clickhouse/databases/db', '{shard}', '{replica}')"}, 26012000))
+}

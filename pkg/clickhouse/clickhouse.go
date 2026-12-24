@@ -1540,8 +1540,9 @@ func (ch *ClickHouse) CreateTable(table Table, query string, dropTable, ignoreDe
 		}))
 	}
 	// full-definition ATTACH MATERIALIZED VIEW validates SELECT like CREATE since ClickHouse#133025 (26.3.72.8+),
+	// CREATE, used for views with an inner table since 26.12, validates it too,
 	// source tables may be not restored (--tables filter), setting available since 24.9
-	if version >= 24009000 && strings.HasPrefix(query, "ATTACH MATERIALIZED VIEW") {
+	if version >= 24009000 && (strings.HasPrefix(query, "ATTACH MATERIALIZED VIEW") || strings.HasPrefix(query, "CREATE MATERIALIZED VIEW")) {
 		ctx = clickhouse.Context(ctx, clickhouse.WithSettings(clickhouse.Settings{
 			"allow_materialized_view_with_bad_select": 1,
 		}))

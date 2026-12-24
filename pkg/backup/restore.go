@@ -2188,9 +2188,15 @@ func (b *Backuper) restoreSchemaRegular(ctx context.Context, tablesForRestore Li
 			kafkaKeeper.Close()
 		}
 	}()
+	innerTables := innerTablesOfViews(tablesForRestore, databaseEnginesForRestore, version)
 	for restoreRetries < totalRetries {
 		var notRestoredTables ListOfTables
 		for _, schema := range tablesForRestore {
+			// CREATE of the view makes an empty inner table, so the inner table from the backup shall wait for the view
+			if isViewCreated, isInnerTable := innerTables[metadata.TableTitle{Database: schema.Database, Table: schema.Table}]; isInnerTable && !isViewCreated {
+				notRestoredTables = append(notRestoredTables, schema)
+				continue
+			}
 			if _, isCreated := isDatabaseCreated[schema.Database]; !isCreated {
 				var createDbErr error
 				if version > 20008000 && databaseEnginesForRestore[schema.Database] != "" {
@@ -2205,6 +2211,20 @@ func (b *Backuper) restoreSchemaRegular(ctx context.Context, tablesForRestore Li
 			}
 			//materialized and window views should restore via ATTACH
 			b.replaceCreateToAttachForView(schema)
+			innerTable, _ := viewInnerTable(schema)
+			_, isViewWithInnerTable := innerTables[innerTable]
+			// since 26.12 ATTACH with a full definition is rejected for a view with an inner table (ClickHouse#131048)
+			if isViewWithInnerTable {
+				// CREATE names the inner table after the engine of the existing database, which can differ from the engine in the backup
+				targetEngine := ""
+				if engineErr := b.ch.SelectSingleRow(ctx, &targetEngine, "SELECT engine FROM system.databases WHERE name=?", schema.Database); engineErr != nil {
+					return errors.Wrapf(engineErr, "can't get engine of database '%s'", schema.Database)
+				}
+				if strings.HasPrefix(innerTable.Table, ".inner.") != (targetEngine == "Ordinary" || targetEngine == "Memory") {
+					return errors.Errorf("can't restore materialized view `%s`.`%s`: database engine is %s, not the one in the backup, its inner table would not be `%s`", schema.Database, schema.Table, targetEngine, innerTable.Table)
+				}
+				schema.Query = strings.Replace(schema.Query, "ATTACH MATERIALIZED VIEW", "CREATE MATERIALIZED VIEW", 1)
+			}
 			// inside ENGINE=Replicated database the initiator generates the table UUID and shares it with other replicas via database DDL log,
 			// so {uuid} in ReplicatedMergeTree path is already unique and the replica of dropped table is removed by replicated DROP TABLE,
 			// explicit zookeeper_path different from default_replica_path is rejected with code 36, https://github.com/Altinity/clickhouse-backup/issues/1611
@@ -2227,6 +2247,17 @@ func (b *Backuper) restoreSchemaRegular(ctx context.Context, tablesForRestore Li
 				Database: schema.Database,
 				Name:     schema.Table,
 			}, schema.Query, false, false, b.cfg.General.RestoreSchemaOnCluster, version, b.DefaultDataPath, schemaAsAttach, databaseEnginesForRestore[schema.Database])
+
+			// drop the empty inner table right after CREATE, a replica in ZooKeeper would change the path of the restored one
+			if restoreErr == nil && isViewWithInnerTable {
+				if dropErr := b.ch.DropOrDetachTable(clickhouse.Table{
+					Database: innerTable.Database,
+					Name:     innerTable.Table,
+				}, "", b.cfg.General.RestoreSchemaOnCluster, true, version, b.DefaultDataPath, false, databaseEnginesForRestore[schema.Database]); dropErr != nil {
+					return errors.Wrapf(dropErr, "can't drop empty inner table `%s`.`%s`", innerTable.Database, innerTable.Table)
+				}
+				innerTables[innerTable] = true
+			}
 
 			if restoreErr != nil {
 				restoreRetries++
@@ -2251,8 +2282,42 @@ func (b *Backuper) restoreSchemaRegular(ctx context.Context, tablesForRestore Li
 	return nil
 }
 
+// viewInnerTable - name of the inner table which the materialized view has when it is created without `TO db.table`
+func viewInnerTable(view *metadata.TableMetadata) (metadata.TableTitle, bool) {
+	if !strings.HasPrefix(view.Query, "ATTACH MATERIALIZED VIEW") && !strings.HasPrefix(view.Query, "CREATE MATERIALIZED VIEW") {
+		return metadata.TableTitle{}, false
+	}
+	name := ".inner." + view.Table
+	if matches := uuidRE.FindStringSubmatch(view.Query); len(matches) > 0 {
+		name = ".inner_id." + matches[1]
+	}
+	return metadata.TableTitle{Database: view.Database, Table: name}, true
+}
+
+// innerTablesOfViews - since 26.12 (ClickHouse#131048) ATTACH with a full definition of a materialized view with an inner table is rejected,
+// returns inner tables of such views from tables, the value is false until the view is created.
+// Replicated databases are skipped, CREATE there doesn't keep the UUID which binds the view to the inner table
+func innerTablesOfViews(tables ListOfTables, databaseEngines map[string]string, version int) map[metadata.TableTitle]bool {
+	innerTables := map[metadata.TableTitle]bool{}
+	if version < 26012000 {
+		return innerTables
+	}
+	exists := make(map[metadata.TableTitle]struct{}, len(tables))
+	for _, t := range tables {
+		exists[metadata.TableTitle{Database: t.Database, Table: t.Table}] = struct{}{}
+	}
+	for _, t := range tables {
+		innerTable, isView := viewInnerTable(t)
+		if _, found := exists[innerTable]; isView && found && !strings.HasPrefix(databaseEngines[t.Database], "Replicated") {
+			innerTables[innerTable] = false
+		}
+	}
+	return innerTables
+}
+
 var replicatedParamsRE = regexp.MustCompile(`(Replicated[a-zA-Z]*MergeTree)\('([^']+)'(\s*,\s*)'([^']+)'\)|(Replicated[a-zA-Z]*MergeTree)\(\)`)
 var replicatedUuidRE = regexp.MustCompile(` UUID '([^']+)'`)
+var toInnerUUIDRE = regexp.MustCompile(` TO INNER UUID '([^']+)'`)
 
 func (b *Backuper) checkReplicaAlreadyExistsAndChangeReplicationPath(ctx context.Context, schema *metadata.TableMetadata, version int) error {
 	if matches := replicatedParamsRE.FindAllStringSubmatch(schema.Query, -1); len(matches) > 0 {
@@ -2286,7 +2351,12 @@ func (b *Backuper) checkReplicaAlreadyExistsAndChangeReplicationPath(ctx context
 		if resolvedReplicaName, err = b.ch.ApplyMacros(ctx, replicaName); err != nil {
 			log.Fatal().Stack().Msgf("can't ApplyMacros to %s error: %v", replicaPath, err)
 		}
-		if matches = replicatedUuidRE.FindAllStringSubmatch(schema.Query, 1); len(matches) > 0 {
+		// CREATE registers the inner table of a view under TO INNER UUID, not under the view UUID
+		uuidRE := replicatedUuidRE
+		if strings.HasPrefix(schema.Query, "CREATE MATERIALIZED VIEW") && strings.Contains(schema.Query, " TO INNER UUID ") {
+			uuidRE = toInnerUUIDRE
+		}
+		if matches = uuidRE.FindAllStringSubmatch(schema.Query, 1); len(matches) > 0 {
 			resolvedReplicaPath = strings.Replace(resolvedReplicaPath, "{uuid}", matches[0][1], -1)
 		}
 		if version < 19017000 {
