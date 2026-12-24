@@ -960,17 +960,18 @@ func (bd *BackupDestination) UploadPath(ctx context.Context, baseLocalPath strin
 			if fInfo.Mode().IsRegular() {
 				atomic.AddInt64(&totalBytes, fInfo.Size())
 			}
-			f, err := os.Open(filepath.Clean(path.Join(baseLocalPath, filename)))
-			if err != nil {
-				return errors.Wrap(err, "UploadPath Open")
-			}
-			defer func() {
-				if err := f.Close(); err != nil {
-					log.Warn().Msgf("can't close UploadPath file descriptor %v: %v", f, err)
-				}
-			}()
 			retry := retrier.New(retrier.ExponentialBackoff(RetriesOnFailure, common.AddRandomJitter(RetriesDuration, RetriesJitter)), RertierClassifier)
 			err = retry.RunCtx(ctx, func(ctx context.Context) error {
+				// open for each attempt, a failed attempt has already read its descriptor, https://github.com/Altinity/clickhouse-backup/issues/1291
+				f, err := os.Open(filepath.Clean(path.Join(baseLocalPath, filename)))
+				if err != nil {
+					return errors.Wrap(err, "UploadPath Open")
+				}
+				defer func() {
+					if err := f.Close(); err != nil {
+						log.Warn().Msgf("can't close UploadPath file descriptor %v: %v", f, err)
+					}
+				}()
 				return bd.PutFile(ctx, path.Join(remotePath, filename), bwlimit.ReadCloser(ctx, f, limiter), fInfo.Size())
 			})
 			if err != nil {
