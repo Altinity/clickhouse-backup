@@ -82,7 +82,10 @@ func Run(cliCtx *cli.Command, newCliApp func() *cli.Command, configPath string, 
 	status.SetAPIServerMode()
 	// applies --env to the process environment once, so every later ReloadConfig and cliApp re-entry sees it,
 	// invalid config, including a bad --env value, is fatal, only ClickHouse connectivity is worth waiting for
-	cfg := config.GetConfigFromCli(cliCtx)
+	cfg, err := config.GetConfigFromCli(cliCtx)
+	if err != nil {
+		return err
+	}
 	log.Debug().Msg("Wait for ClickHouse")
 	for {
 		ch := clickhouse.NewClickHouse(&cfg.ClickHouse)

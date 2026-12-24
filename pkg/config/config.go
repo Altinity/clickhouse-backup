@@ -951,7 +951,10 @@ func PrintConfig(ctx *cli.Command) error {
 	if ctx == nil {
 		cfg = DefaultConfig()
 	} else {
-		cfg = GetConfigFromCli(ctx)
+		var err error
+		if cfg, err = GetConfigFromCli(ctx); err != nil {
+			return err
+		}
 	}
 	yml, _ := yaml.Marshal(&cfg)
 	fmt.Print(string(yml))
@@ -1138,7 +1141,7 @@ func DefaultConfig() *Config {
 	}
 }
 
-func GetConfigFromCli(ctx *cli.Command) *Config {
+func GetConfigFromCli(ctx *cli.Command) (*Config, error) {
 	var oldEnvValues map[string]oldEnvValues
 	// peek disable_environment_override from the config file before applying --env,
 	// deliberately ignoring the environment, so the option can't be bypassed by the mechanisms it disables
@@ -1151,13 +1154,15 @@ func GetConfigFromCli(ctx *cli.Command) *Config {
 	}
 	configPath := GetConfigPath(ctx)
 	cfg, err := LoadConfig(configPath)
-	if err != nil {
-		log.Fatal().Stack().Err(err).Send()
-	}
 	// --env stays in the process environment, so config reloads of long-lived `watch` and `server` see it with plain LoadConfig,
-	// only commands re-entered from the API server restore it, their own --env shall not leak into the server process
-	if ctx.Int("command-id") != status.NotFromAPI {
+	// only commands re-entered from the API server restore it, their own --env shall not leak into the server process.
+	// A failed load restores it too, the server process shall not keep a value which it can't load
+	if err != nil || ctx.Int("command-id") != status.NotFromAPI {
 		RestoreEnvVars(oldEnvValues)
+	}
+	// no log.Fatal here, the API server re-enters commands in its own process
+	if err != nil {
+		return nil, err
 	}
 	// `restore`/`restore_remote` expose --rebind-replica-path-if-exists to override the config value per invocation.
 	// Only override when passed as true, so the flag's default `false` doesn't clobber a `true` from the config file.
@@ -1179,7 +1184,7 @@ func GetConfigFromCli(ctx *cli.Command) *Config {
 	if ctx.Bool("allow-missing-files") {
 		cfg.General.AllowMissingFilesOnDownload = true
 	}
-	return cfg
+	return cfg, nil
 }
 
 func GetConfigPath(ctx *cli.Command) string {
