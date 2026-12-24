@@ -232,7 +232,7 @@ func TestDisableEnvironmentOverride(t *testing.T) {
 
 	// --env overrides config file values by default
 	writeConfig(false)
-	cfg = GetConfigFromCli(newCliContext("S3_BUCKET=from-cli"))
+	cfg = getConfigFromCli(t, newCliContext("S3_BUCKET=from-cli"))
 	if cfg.S3.Bucket != "from-cli" {
 		t.Fatalf("expected --env override %q, got %q", "from-cli", cfg.S3.Bucket)
 	}
@@ -243,7 +243,7 @@ func TestDisableEnvironmentOverride(t *testing.T) {
 		t.Fatalf("can't unset S3_BUCKET: %v", err)
 	}
 	writeConfig(true)
-	cfg = GetConfigFromCli(newCliContext("S3_BUCKET=from-cli"))
+	cfg = getConfigFromCli(t, newCliContext("S3_BUCKET=from-cli"))
 	if cfg.S3.Bucket != "from-file" {
 		t.Fatalf("expected config file value %q, got %q", "from-file", cfg.S3.Bucket)
 	}
@@ -284,7 +284,7 @@ func TestGetConfigFromCliKeepsEnvOverride(t *testing.T) {
 
 	resetEnv()
 	writeConfig(false)
-	assertOverridden(GetConfigFromCli(ctx), "GetConfigFromCli")
+	assertOverridden(getConfigFromCli(t, ctx), "GetConfigFromCli")
 	for i := 0; i < 2; i++ {
 		cfg, err := LoadConfig(GetConfigPath(ctx))
 		if err != nil {
@@ -295,7 +295,7 @@ func TestGetConfigFromCliKeepsEnvOverride(t *testing.T) {
 
 	// commands re-entered from the API server restore the environment, their --env shall not leak into the server process
 	resetEnv()
-	cfg := GetConfigFromCli(parseTestFlags(t, append([]string{"--config", configPath, "--command-id", "5"}, envArgs...)...))
+	cfg := getConfigFromCli(t, parseTestFlags(t, append([]string{"--config", configPath, "--command-id", "5"}, envArgs...)...))
 	assertOverridden(cfg, "re-entered GetConfigFromCli")
 	for _, name := range []string{"REMOTE_STORAGE", "BACKUPS_TO_KEEP_REMOTE"} {
 		if _, present := os.LookupEnv(name); present {
@@ -309,13 +309,44 @@ func TestGetConfigFromCliKeepsEnvOverride(t *testing.T) {
 	// disable_environment_override: true ignores --env and doesn't touch the process environment
 	resetEnv()
 	writeConfig(true)
-	cfg = GetConfigFromCli(ctx)
+	cfg = getConfigFromCli(t, ctx)
 	if cfg.General.RemoteStorage != "s3" || cfg.General.BackupsToKeepRemote != 3 || cfg.S3.Bucket != "from-file" {
 		t.Fatalf("expected config file values with disable_environment_override, got remote_storage=%q backups_to_keep_remote=%d s3->bucket=%q", cfg.General.RemoteStorage, cfg.General.BackupsToKeepRemote, cfg.S3.Bucket)
 	}
 	if _, present := os.LookupEnv("REMOTE_STORAGE"); present {
 		t.Fatal("--env leaked into the process environment while disable_environment_override is enabled")
 	}
+}
+
+// TestGetConfigFromCliLoadError - a failed load returns an error and doesn't keep --env in the process environment,
+// also for api->backup_actions_skip_commands, which are re-entered from the API server with --command-id=-1
+func TestGetConfigFromCliLoadError(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yml")
+	if err := os.WriteFile(configPath, []byte("general: ["), 0600); err != nil {
+		t.Fatalf("can't write config file: %v", err)
+	}
+	for _, commandId := range []string{"5", "-1"} {
+		t.Setenv("S3_BUCKET", "ambient")
+		_, err := GetConfigFromCli(parseTestFlags(t, "--config", configPath, "--command-id", commandId, "--env", "S3_BUCKET=from-cli"))
+		if err == nil {
+			t.Fatalf("command-id %s: expected a config load error", commandId)
+		}
+		if got := os.Getenv("S3_BUCKET"); got != "ambient" {
+			t.Fatalf("command-id %s: expected ambient S3_BUCKET restored, got %q", commandId, got)
+		}
+	}
+	if err := PrintConfig(parseTestFlags(t, "--config", configPath)); err == nil {
+		t.Fatalf("print-config: expected a config load error")
+	}
+}
+
+func getConfigFromCli(t *testing.T, ctx *cli.Command) *Config {
+	t.Helper()
+	cfg, err := GetConfigFromCli(ctx)
+	if err != nil {
+		t.Fatalf("GetConfigFromCli: %v", err)
+	}
+	return cfg
 }
 
 func newEnvContext(t *testing.T, values ...string) *cli.Command {

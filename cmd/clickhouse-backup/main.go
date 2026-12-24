@@ -60,6 +60,15 @@ func withDryRunResult(c *cli.Command, b *backup.Backuper, err error) error {
 	return err
 }
 
+// newBackuper creates the Backuper of a command from its CLI context
+func newBackuper(c *cli.Command) (*backup.Backuper, error) {
+	cfg, err := config.GetConfigFromCli(c)
+	if err != nil {
+		return nil, err
+	}
+	return backup.NewBackuper(cfg), nil
+}
+
 // newRootCommand builds a fresh root command. In urfave/cli v3 parsed values live
 // in the cli.Flag structs themselves and are not reset between Command.Run calls,
 // so the API server, which re-enters the CLI in process and may do so in parallel
@@ -105,7 +114,10 @@ func newRootCommand() *cli.Command {
 			Usage:     "List of tables, exclude skip_tables",
 			UsageText: "clickhouse-backup tables [--tables=<db>.<table>] [--remote-backup=<backup-name>] [--local-backup=<backup-name>] [-f, --format=<text|json|yaml|csv|tsv>] [--all] [--parts] [--partitions]",
 			Action: func(ctx context.Context, c *cli.Command) error {
-				b := backup.NewBackuper(config.GetConfigFromCli(c))
+				b, err := newBackuper(c)
+				if err != nil {
+					return err
+				}
 				return b.PrintTables(c.Bool("all"), c.String("table"), c.String("remote-backup"), c.String("local-backup"), c.String("format"), c.Bool("parts"), c.Bool("partitions"), commandIdFromCli(c))
 			},
 			Flags: []cli.Flag{
@@ -161,7 +173,10 @@ func newRootCommand() *cli.Command {
 			UsageText:   "clickhouse-backup create [-t, --tables=<db>.<table>] [--partitions=<partition_names>] [--diff-from-remote=<backup-name>] [-s, --schema] [--rbac] [--configs] [--named-collections] [--skip-check-parts-columns] [--resume] <backup_name>",
 			Description: "Create new backup",
 			Action: func(ctx context.Context, c *cli.Command) error {
-				b := backup.NewBackuper(config.GetConfigFromCli(c))
+				b, err := newBackuper(c)
+				if err != nil {
+					return err
+				}
 				b.DryRun = c.Bool("dry-run")
 				b.EmbeddedOnClusterWorker = c.Bool("embedded-on-cluster-worker")
 				return withDryRunResult(c, b, b.CreateBackup(c.Args().First(), c.String("diff-from-remote"), c.String("t"), c.StringSlice("partitions"), c.Bool("s"), c.Bool("rbac"), c.Bool("rbac-only"), c.Bool("configs"), c.Bool("configs-only"), c.Bool("named-collections"), c.Bool("named-collections-only"), c.Bool("skip-check-parts-columns"), c.StringSlice("skip-projections"), c.Bool("resume"), version, commandIdFromCli(c)))
@@ -260,7 +275,10 @@ func newRootCommand() *cli.Command {
 			UsageText:   "clickhouse-backup create_remote [-t, --tables=<db>.<table>] [--partitions=<partition_names>] [--diff-from=<local_backup_name>] [--diff-from-remote=<local_backup_name>] [--schema] [--rbac] [--configs] [--named-collections] [--resumable] [--skip-check-parts-columns] <backup_name>",
 			Description: "Create and upload",
 			Action: func(ctx context.Context, c *cli.Command) error {
-				b := backup.NewBackuper(config.GetConfigFromCli(c))
+				b, err := newBackuper(c)
+				if err != nil {
+					return err
+				}
 				b.DryRun = c.Bool("dry-run")
 				b.EmbeddedOnClusterWorker = c.Bool("embedded-on-cluster-worker")
 				return withDryRunResult(c, b, b.CreateToRemote(c.Args().First(), c.Bool("delete-source"), c.String("diff-from"), c.String("diff-from-remote"), c.String("tables"), c.StringSlice("partitions"), c.StringSlice("skip-projections"), c.Bool("schema"), c.Bool("rbac"), c.Bool("rbac-only"), c.Bool("configs"), c.Bool("configs-only"), c.Bool("named-collections"), c.Bool("named-collections-only"), c.Bool("skip-check-parts-columns"), c.Bool("resume"), c.Bool("streaming"), version, commandIdFromCli(c)))
@@ -374,7 +392,10 @@ func newRootCommand() *cli.Command {
 			Usage:     "Upload backup to remote storage",
 			UsageText: "clickhouse-backup upload [-t, --tables=<db>.<table>] [--partitions=<partition_names>] [-s, --schema] [--diff-from=<local_backup_name>] [--diff-from-remote=<remote_backup_name>] [--resumable] <backup_name>",
 			Action: func(ctx context.Context, c *cli.Command) error {
-				b := backup.NewBackuper(config.GetConfigFromCli(c))
+				b, err := newBackuper(c)
+				if err != nil {
+					return err
+				}
 				b.DryRun = c.Bool("dry-run")
 				b.EmbeddedOnClusterWorker = c.Bool("embedded-on-cluster-worker")
 				return withDryRunResult(c, b, b.Upload(c.Args().First(), c.Bool("delete-source"), c.String("diff-from"), c.String("diff-from-remote"), c.String("t"), c.StringSlice("partitions"), c.StringSlice("skip-projections"), c.Bool("schema"), c.Bool("rbac-only"), c.Bool("configs-only"), c.Bool("named-collections-only"), c.Bool("resume"), version, commandIdFromCli(c)))
@@ -463,9 +484,11 @@ func newRootCommand() *cli.Command {
 			Usage:     "List of backups",
 			UsageText: "clickhouse-backup list [all|local|remote] [latest|previous]",
 			Action: func(ctx context.Context, c *cli.Command) error {
-				b := backup.NewBackuper(config.GetConfigFromCli(c))
-				err := b.List(c.Args().Get(0), c.Args().Get(1), c.String("format"))
-				return err
+				b, err := newBackuper(c)
+				if err != nil {
+					return err
+				}
+				return b.List(c.Args().Get(0), c.Args().Get(1), c.String("format"))
 			},
 			Flags: []cli.Flag{
 				&cli.StringFlag{
@@ -481,7 +504,10 @@ func newRootCommand() *cli.Command {
 			Usage:     "Download backup from remote storage",
 			UsageText: "clickhouse-backup download [-t, --tables=<db>.<table>] [--partitions=<partition_names>] [-s, --schema] [--resumable] <backup_name>",
 			Action: func(ctx context.Context, c *cli.Command) error {
-				b := backup.NewBackuper(config.GetConfigFromCli(c))
+				b, err := newBackuper(c)
+				if err != nil {
+					return err
+				}
 				b.DryRun = c.Bool("dry-run")
 				b.EmbeddedOnClusterWorker = c.Bool("embedded-on-cluster-worker")
 				b.DiskLimit = c.Int("disk-limit")
@@ -565,7 +591,10 @@ func newRootCommand() *cli.Command {
 			Usage:     "Copy required parts from `required_backup` chain into remote backup and remove `required_backup` dependency, so backup becomes full",
 			UsageText: "clickhouse-backup rebase <backup_name>",
 			Action: func(ctx context.Context, c *cli.Command) error {
-				b := backup.NewBackuper(config.GetConfigFromCli(c))
+				b, err := newBackuper(c)
+				if err != nil {
+					return err
+				}
 				if c.Args().First() == "" {
 					log.Err(fmt.Errorf("backup name must be defined")).Send()
 					cli.ShowCommandHelpAndExit(ctx, c.Root(), c.Name, 1)
@@ -578,7 +607,10 @@ func newRootCommand() *cli.Command {
 			Usage:     "Move data parts inside local backup between disks to match current system.parts layout and storage policy, skip parts on object disks",
 			UsageText: "clickhouse-backup rebalance [-t, --tables=<db>.<table>] [--dry-run] <backup_name>",
 			Action: func(ctx context.Context, c *cli.Command) error {
-				b := backup.NewBackuper(config.GetConfigFromCli(c))
+				b, err := newBackuper(c)
+				if err != nil {
+					return err
+				}
 				if c.Args().First() == "" {
 					log.Err(fmt.Errorf("backup name must be defined")).Send()
 					cli.ShowCommandHelpAndExit(ctx, c.Root(), c.Name, 1)
@@ -604,7 +636,10 @@ func newRootCommand() *cli.Command {
 			Usage:     "Create schema and restore data from backup",
 			UsageText: "clickhouse-backup restore  [-t, --tables=<db>.<table>] [-m, --restore-database-mapping=<originDB>:<targetDB>[,<...>]] [--tm, --restore-table-mapping=<originTable>:<targetTable>[,<...>]] [--partitions=<partitions_names>] [-s, --schema] [-d, --data] [--rm, --drop] [-i, --ignore-dependencies] [--rbac] [--configs] [--named-collections] [--resume] [--skip-empty-tables] [--skip-kafka-keeper-hold] <backup_name>",
 			Action: func(ctx context.Context, c *cli.Command) error {
-				b := backup.NewBackuper(config.GetConfigFromCli(c))
+				b, err := newBackuper(c)
+				if err != nil {
+					return err
+				}
 				b.DryRun = c.Bool("dry-run")
 				b.EmbeddedOnClusterWorker = c.Bool("embedded-on-cluster-worker")
 				b.SkipKafkaKeeperHold = c.Bool("skip-kafka-keeper-hold")
@@ -755,7 +790,10 @@ func newRootCommand() *cli.Command {
 			Description: "A remote backup with ClickHouse Cloud / native BACKUP layout (.backup without metadata.json, `cloud` in `list remote`) is restored via restore_cloud, only with remote_storage s3 or azblob and without mapping, --schema, --data, --rbac, --configs, --named-collections, --resume and --streaming options\n" +
 				"   https://github.com/Altinity/clickhouse-backup/issues/1574",
 			Action: func(ctx context.Context, c *cli.Command) error {
-				b := backup.NewBackuper(config.GetConfigFromCli(c))
+				b, err := newBackuper(c)
+				if err != nil {
+					return err
+				}
 				b.DryRun = c.Bool("dry-run")
 				b.EmbeddedOnClusterWorker = c.Bool("embedded-on-cluster-worker")
 				b.DiskLimit = c.Int("disk-limit")
@@ -935,7 +973,10 @@ func newRootCommand() *cli.Command {
 					log.Err(fmt.Errorf("backup prefix must be defined")).Send()
 					cli.ShowCommandHelpAndExit(ctx, c.Root(), c.Name, 1)
 				}
-				b := backup.NewBackuper(config.GetConfigFromCli(c))
+				b, err := newBackuper(c)
+				if err != nil {
+					return err
+				}
 				b.DryRun = c.Bool("dry-run")
 				return b.RestoreCloud(backup.RestoreCloudOptions{
 					Prefix:            c.Args().First(),
@@ -1056,7 +1097,10 @@ func newRootCommand() *cli.Command {
 			Usage:     "Delete specific backup",
 			UsageText: "clickhouse-backup delete [--force] <local|remote> <backup_name>",
 			Action: func(ctx context.Context, c *cli.Command) error {
-				b := backup.NewBackuper(config.GetConfigFromCli(c))
+				b, err := newBackuper(c)
+				if err != nil {
+					return err
+				}
 				if c.Args().Get(0) != "local" && c.Args().Get(0) != "remote" {
 					log.Err(fmt.Errorf("Unknown sub-command '%s', use 'local' or 'remote'\n", c.Args().Get(0))).Send()
 					cli.ShowCommandHelpAndExit(ctx, c.Root(), c.Name, 1)
@@ -1107,7 +1151,10 @@ func newRootCommand() *cli.Command {
 			Description: "Unfreeze the shadow directories recorded in `<backup_name>/freezes.tmp` of local backups which are not processed by a running clickhouse-backup process\n" +
 				"Use --older-than to also remove shadow directories without such record which were not modified for the given duration, use --all to remove everything in 'shadow'",
 			Action: func(ctx context.Context, c *cli.Command) error {
-				b := backup.NewBackuper(config.GetConfigFromCli(c))
+				b, err := newBackuper(c)
+				if err != nil {
+					return err
+				}
 				b.DryRun = c.Bool("dry-run")
 				return b.Clean(commandIdFromCli(c), c.Bool("all"), c.Duration("older-than"))
 			},
@@ -1134,7 +1181,10 @@ func newRootCommand() *cli.Command {
 			Usage:     "Remove all broken remote backups",
 			UsageText: "clickhouse-backup clean_remote_broken [--include=glob ...]",
 			Action: func(ctx context.Context, c *cli.Command) error {
-				b := backup.NewBackuper(config.GetConfigFromCli(c))
+				b, err := newBackuper(c)
+				if err != nil {
+					return err
+				}
 				return b.CleanRemoteBroken(status.NotFromAPI, c.StringSlice("include"))
 			},
 			Flags: []cli.Flag{
@@ -1148,7 +1198,10 @@ func newRootCommand() *cli.Command {
 			Name:  "clean_local_broken",
 			Usage: "Remove all broken local backups",
 			Action: func(ctx context.Context, c *cli.Command) error {
-				b := backup.NewBackuper(config.GetConfigFromCli(c))
+				b, err := newBackuper(c)
+				if err != nil {
+					return err
+				}
 				return b.CleanLocalBroken(status.NotFromAPI)
 			},
 		},
@@ -1158,7 +1211,10 @@ func newRootCommand() *cli.Command {
 			UsageText:   "clickhouse-backup clean_broken_retention [--commit] [--include=glob ...] [--exclude=glob ...]",
 			Description: "Walks top-level of remote `path` and `object_disks_path`, batch-deletes (with retry) every entry that is not a live backup and is not excluded by --exclude globs and is matched by --include globs (if provided). Object disk orphans are deleted in parallel with progress tracking. Pass --commit to actually delete; without it the command only logs what would be deleted.",
 			Action: func(ctx context.Context, c *cli.Command) error {
-				b := backup.NewBackuper(config.GetConfigFromCli(c))
+				b, err := newBackuper(c)
+				if err != nil {
+					return err
+				}
 				return b.CleanBrokenRetention(status.NotFromAPI, c.StringSlice("include"), c.StringSlice("exclude"), c.Bool("commit"))
 			},
 			Flags: []cli.Flag{
@@ -1183,7 +1239,10 @@ func newRootCommand() *cli.Command {
 			UsageText:   "clickhouse-backup watch [--watch-interval=1h] [--full-interval=24h] [--watch-backup-name-template=shard{shard}-{type}-{time:20060102150405}] [--schedule=name=<name>,full=<cron>,increment=<cron>] [-t, --tables=<db>.<table>] [--partitions=<partitions_names>] [--schema] [--rbac] [--configs] [--skip-check-parts-columns]",
 			Description: "Execute create_remote + delete local, create full backup every `--full-interval`, create and upload incremental backup every `--watch-interval` use previous backup as base with `--diff-from-remote` option, use `backups_to_keep_remote` config option for properly deletion remote backups, will delete old backups which not have references from other backups. Use `--schedule` instead of intervals to run backups on cron expressions",
 			Action: func(ctx context.Context, c *cli.Command) error {
-				b := backup.NewBackuper(config.GetConfigFromCli(c))
+				b, err := newBackuper(c)
+				if err != nil {
+					return err
+				}
 				return b.Watch(c.String("watch-interval"), c.String("full-interval"), c.String("watch-backup-name-template"), c.StringSlice("schedule"), c.String("tables"), c.StringSlice("partitions"), c.StringSlice("skip-projections"), c.Bool("schema"), c.Bool("rbac"), c.Bool("configs"), c.Bool("named-collections"), c.Bool("skip-check-parts-columns"), c.Bool("delete-source"), c.Bool("streaming"), version, commandIdFromCli(c), nil, c)
 			},
 			Flags: []cli.Flag{

@@ -42,9 +42,12 @@ func runWithCLIStatus(ctx context.Context, c *cli.Command, name string, action c
 	if status.APIServerMode() || commandIdFromCli(c) != status.NotFromAPI {
 		return action(ctx, c)
 	}
-	cfg := config.GetConfigFromCli(c)
+	cfg, err := config.GetConfigFromCli(c)
+	if err != nil {
+		return err
+	}
 	commandId, _ := status.Current.StartWithCallback(cliFullCommand(c, name), uuid.NewString(), cliCallback(cfg))
-	err := action(ctx, c)
+	err = action(ctx, c)
 	status.Current.Stop(commandId, err)
 	return err
 }
