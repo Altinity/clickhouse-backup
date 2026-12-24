@@ -1370,13 +1370,21 @@ const settingConstraintViolation = 452
 // unless a settings profile doesn't allow to change max_table_size_to_drop. The flag file is still created, ClickHouse without
 // https://github.com/ClickHouse/ClickHouse/pull/88812 doesn't pass the query setting to the inner table of a materialized view,
 // https://github.com/Altinity/clickhouse-backup/issues/1689
+// ClickHouse removes the flag file only when it lifts the limit for a table bigger than max_table_size_to_drop,
+// so the flag file is removed after the query, otherwise the next DROP of any big table ignores the limit
 func (ch *ClickHouse) DropWithoutSizeLimit(ctx context.Context, version int, defaultDataPath string, buildQuery func(liftSizeLimit bool) string) error {
 	if defaultDataPath != "" {
-		f, err := os.Create(path.Join(defaultDataPath, "/flags/force_drop_table"))
+		flagFile := path.Join(defaultDataPath, "/flags/force_drop_table")
+		f, err := os.Create(flagFile)
 		if err != nil {
 			return errors.Wrap(err, "create force_drop_table flag")
 		}
 		_ = f.Close()
+		defer func() {
+			if removeErr := os.Remove(flagFile); removeErr != nil && !os.IsNotExist(removeErr) {
+				log.Warn().Msgf("can't remove %s: %v", flagFile, removeErr)
+			}
+		}()
 	}
 	// max_table_size_to_drop is a query setting since 23.12
 	if version >= 23012000 && !ch.dropSizeSettingDenied.Load() {

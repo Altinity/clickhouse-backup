@@ -157,3 +157,13 @@ func runWithStubbedActions(t *testing.T, args []string) (*cli.Command, error) {
 	err := root.Run(context.Background(), append([]string{"clickhouse-backup"}, args...))
 	return parsed, err
 }
+
+// restore_remote passed c.Bool("replicated-copy-to-detached") to RestoreFromRemote without
+// declaring the flag, so the CLI rejected it with "flag provided but not defined"
+func TestRestoreRemoteAcceptsReplicatedCopyToDetached(t *testing.T) {
+	r := require.New(t)
+	cmd, err := runWithStubbedActions(t, []string{"restore_remote", "--replicated-copy-to-detached", "my_backup"})
+	r.NoError(err)
+	r.NotNil(cmd)
+	r.True(cmd.Bool("replicated-copy-to-detached"))
+}
