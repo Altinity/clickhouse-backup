@@ -1070,11 +1070,13 @@ func (b *Backuper) dropExistsRBAC(ctx context.Context, kind string, name string,
 		// a concurrent restore of the same backup writes uuid/<id> and <type>/<name> znodes one by one,
 		// `replicated` access storage removes both in one keeper multi and fails with "No node" (code 999)
 		// when only uuid/<id> is written yet, retry until the concurrent writer finishes,
+		// 23.8..24.2 format it as "Transaction failed: Op #1, path: ..." without the error name,
+		// older and newer versions as "Transaction failed (No node): Op #1, path: ...",
 		// look https://github.com/Altinity/clickhouse-backup/issues/1048
 		const maxDropAttempts = 10
 		var err error
 		for attempt := 1; attempt <= maxDropAttempts; attempt++ {
-			if err = b.ch.QueryContext(ctx, dropSQL); err == nil || !strings.Contains(err.Error(), "code: 999") || !strings.Contains(err.Error(), "No node") {
+			if err = b.ch.QueryContext(ctx, dropSQL); err == nil || !strings.Contains(err.Error(), "code: 999") || !strings.Contains(err.Error(), "Transaction failed") {
 				break
 			}
 			log.Warn().Msgf("%s attempt %d/%d failed, concurrent RBAC writer: %v", dropSQL, attempt, maxDropAttempts, err)
