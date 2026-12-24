@@ -1442,6 +1442,9 @@ var attachViewRe = regexp.MustCompile(`(?im)^(ATTACH[\s\w]+VIEW[^(]+)(\s+AS\s+.+
 var viewStorageRe = regexp.MustCompile(`(?im)^((?:ATTACH|CREATE)[\s\w]+VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?\S+(?:\s+UUID\s+'[^']+')?)(\s+ENGINE\s*=?\s*.+)`)
 var viewColumnsRe = regexp.MustCompile(`(?im)^((?:ATTACH|CREATE)[\s\w]+VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?\S+(?:\s+UUID\s+'[^']+')?)\s*(\(.+\s+(?:AS|TO)\s+.+)`)
 var createObjRe = regexp.MustCompile(`(?is)^(CREATE [^(]+)(\(.+)`)
+
+// a table without column list, 26.12+ shows ENGINE=Alias tables so, ON CLUSTER shall not go into the engine arguments
+var createTableNoColumnsRe = regexp.MustCompile(`(?is)^(CREATE\s+TABLE\s+[^(]+?)(\s+ENGINE\s*=.+)`)
 var onClusterRe = regexp.MustCompile(`(?im)\s+ON\s+CLUSTER\s+`)
 var distributedRE = regexp.MustCompile(`(Distributed)\(([^,]+),([^)]+)\)`)
 var macroRE = regexp.MustCompile(`(?i){[a-z0-9-_]+}`)
@@ -1601,7 +1604,7 @@ func (ch *ClickHouse) CreateTableAsAttach(query string) error {
 
 func (ch *ClickHouse) enrichQueryWithOnCluster(query string, onCluster string, version int, databaseEngine string) string {
 	if version > 19000000 && !strings.HasPrefix(databaseEngine, "Replicated") && onCluster != "" && !onClusterRe.MatchString(query) {
-		tryMatchReList := []*regexp.Regexp{plainViewSecurityRe, attachViewRefreshRe, attachViewToClauseRe, viewStorageRe, attachViewAsWithRe, attachViewRe, createViewRefreshRe, createViewToClauseRe, createViewAsWithRe, createViewRe, viewColumnsRe, createObjRe}
+		tryMatchReList := []*regexp.Regexp{plainViewSecurityRe, attachViewRefreshRe, attachViewToClauseRe, viewStorageRe, attachViewAsWithRe, attachViewRe, createViewRefreshRe, createViewToClauseRe, createViewAsWithRe, createViewRe, viewColumnsRe, createTableNoColumnsRe, createObjRe}
 		for _, tryMatchRe := range tryMatchReList {
 			if tryMatchRe.MatchString(query) {
 				query = tryMatchRe.ReplaceAllString(query, "$1 ON CLUSTER '"+onCluster+"' $2")

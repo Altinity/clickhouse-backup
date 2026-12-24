@@ -56,7 +56,7 @@ func TestEmptyKeyPrefixRetention(t *testing.T) {
 		env.checkObjectStorageIsEmpty(t, r, "S3", configFile)
 	}()
 
-	chVer := strings.ReplaceAll(os.Getenv("CLICKHOUSE_VERSION"), ".", "_")
+	chVer := strings.NewReplacer(".", "_", "-", "_").Replace(os.Getenv("CLICKHOUSE_VERSION"))
 	tableName := "default.empty_key_prefix_retention_" + chVer
 	env.queryWithNoError(t, r, fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s(id UInt64) ENGINE=MergeTree() ORDER BY id", tableName))
 	defer func() {
