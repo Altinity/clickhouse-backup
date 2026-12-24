@@ -500,11 +500,49 @@ func TestInnerTablesOfViews(t *testing.T) {
 	}
 	databaseEngines := map[string]string{"db": "Atomic"}
 
-	assert.Equal(t, map[metadata.TableTitle]bool{
-		{Database: "db", Table: ".inner_id." + viewUUID}:  false,
-		{Database: "db", Table: ".inner_id." + innerUUID}: false,
-		{Database: "db", Table: ".inner.mv_ordinary"}:     false,
+	assert.Equal(t, map[metadata.TableTitle]*metadata.TableMetadata{
+		{Database: "db", Table: ".inner_id." + viewUUID}:  tables[0],
+		{Database: "db", Table: ".inner_id." + innerUUID}: tables[2],
+		{Database: "db", Table: ".inner.mv_ordinary"}:     tables[4],
 	}, innerTablesOfViews(tables, databaseEngines, 26012000))
 	assert.Empty(t, innerTablesOfViews(tables, databaseEngines, 26008000), "ATTACH works before 26.12")
 	assert.Empty(t, innerTablesOfViews(tables, map[string]string{"db": "Replicated('/clickhouse/databases/db', '{shard}', '{replica}')"}, 26012000))
+}
+
+// CREATE without `TO INNER UUID` gives the inner table a random UUID, the view shall be bound to the inner table from the backup
+func TestAddToInnerUUID(t *testing.T) {
+	const innerQuery = "CREATE TABLE db.`.inner_id.8b9b557a-f777-4b69-8279-7f37cf23a414` UUID '0a961bf7-b296-47de-a21e-7f0f57ed672a' (`v` UInt64) ENGINE = MergeTree ORDER BY v"
+	testCases := []struct {
+		name, viewQuery, innerQuery, expected string
+	}{
+		{
+			name:       "view without TO INNER UUID",
+			viewQuery:  "CREATE MATERIALIZED VIEW db.`my view` UUID '8b9b557a-f777-4b69-8279-7f37cf23a414' (`v` UInt64) ENGINE = MergeTree ORDER BY v AS SELECT v FROM db.src",
+			innerQuery: innerQuery,
+			expected:   "CREATE MATERIALIZED VIEW db.`my view` UUID '8b9b557a-f777-4b69-8279-7f37cf23a414' TO INNER UUID '0a961bf7-b296-47de-a21e-7f0f57ed672a' (`v` UInt64) ENGINE = MergeTree ORDER BY v AS SELECT v FROM db.src",
+		},
+		{
+			name:       "view with TO INNER UUID",
+			viewQuery:  "CREATE MATERIALIZED VIEW db.mv UUID '8b9b557a-f777-4b69-8279-7f37cf23a414' TO INNER UUID '0a961bf7-b296-47de-a21e-7f0f57ed672a' (`v` UInt64) ENGINE = MergeTree ORDER BY v AS SELECT v FROM db.src",
+			innerQuery: innerQuery,
+			expected:   "CREATE MATERIALIZED VIEW db.mv UUID '8b9b557a-f777-4b69-8279-7f37cf23a414' TO INNER UUID '0a961bf7-b296-47de-a21e-7f0f57ed672a' (`v` UInt64) ENGINE = MergeTree ORDER BY v AS SELECT v FROM db.src",
+		},
+		{
+			name:       "refreshable view finds the inner table by name",
+			viewQuery:  "CREATE MATERIALIZED VIEW db.mv UUID '8b9b557a-f777-4b69-8279-7f37cf23a414' REFRESH EVERY 1 HOUR (`v` UInt64) ENGINE = MergeTree ORDER BY v AS SELECT v FROM db.src",
+			innerQuery: innerQuery,
+			expected:   "CREATE MATERIALIZED VIEW db.mv UUID '8b9b557a-f777-4b69-8279-7f37cf23a414' REFRESH EVERY 1 HOUR (`v` UInt64) ENGINE = MergeTree ORDER BY v AS SELECT v FROM db.src",
+		},
+		{
+			name:       "Ordinary database has no UUID",
+			viewQuery:  "CREATE MATERIALIZED VIEW db.mv (`v` UInt64) ENGINE = MergeTree ORDER BY v AS SELECT v FROM db.src",
+			innerQuery: "CREATE TABLE db.`.inner.mv` (`v` UInt64) ENGINE = MergeTree ORDER BY v",
+			expected:   "CREATE MATERIALIZED VIEW db.mv (`v` UInt64) ENGINE = MergeTree ORDER BY v AS SELECT v FROM db.src",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, addToInnerUUID(tc.viewQuery, tc.innerQuery))
+		})
+	}
 }

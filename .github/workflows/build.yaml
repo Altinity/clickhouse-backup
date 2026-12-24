@@ -349,6 +349,7 @@ jobs:
           - '25.8'
           - '26.3'
           - '26.8'
+          - '26.12'
     steps:
       - name: Checkout project
         uses: actions/checkout@v7.0.1

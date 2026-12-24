@@ -39,6 +39,11 @@ func TestInnerTablesMaterializedView(t *testing.T) {
 	r.Equal(uint64(100), rowCnt)
 	r.NoError(env.ch.SelectSingleRowNoCtx(&rowCnt, "SELECT count() FROM test_mv.mv_with_dst"))
 	r.Equal(uint64(100), rowCnt)
+	// the restored view shall be bound to the restored inner table, 26.12+ restores the view via CREATE, ClickHouse#131048
+	env.queryWithNoError(t, r, "CREATE TABLE IF NOT EXISTS test_mv.src_table (v UInt64) ENGINE=MergeTree() ORDER BY v")
+	env.queryWithNoError(t, r, "INSERT INTO test_mv.src_table SELECT number FROM numbers(100)")
+	r.NoError(env.ch.SelectSingleRowNoCtx(&rowCnt, "SELECT count() FROM test_mv.mv_with_inner"))
+	r.Equal(uint64(200), rowCnt)
 
 	env.DockerExecNoError(r, "clickhouse-backup", "clickhouse-backup", "-c", "/etc/clickhouse-backup/config-s3.yml", "delete", "local", "test_mv")
 	env.DockerExecNoError(r, "clickhouse-backup", "clickhouse-backup", "-c", "/etc/clickhouse-backup/config-s3.yml", "delete", "remote", "test_mv")
