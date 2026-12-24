@@ -871,6 +871,11 @@ func newRootCommand() *cli.Command {
 					Usage:  "Use DETACH/ATTACH instead of DROP/CREATE for schema restoration",
 				},
 				&cli.BoolFlag{
+					Name:   "replicated-copy-to-detached",
+					Hidden: false,
+					Usage:  "Copy data to detached folder for Replicated*MergeTree tables but skip ATTACH PART step",
+				},
+				&cli.BoolFlag{
 					Name:   "hardlink-exists-files",
 					Hidden: false,
 					Usage:  "Create hardlinks for existing files instead of downloading",

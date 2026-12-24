@@ -33,3 +33,25 @@ func TestExtractPartitionByExpr(t *testing.T) {
 	require.Equal(t, "toYYYYMM(event_date)", ExtractPartitionByExpr("CREATE TABLE vs.t (`a` Int64) ENGINE = MergeTree PARTITION BY toYYYYMM(event_date) ORDER BY a"))
 	require.Equal(t, "", ExtractPartitionByExpr("CREATE TABLE vs.t (`a` Int64) ENGINE = MergeTree ORDER BY a"))
 }
+
+func TestSplitAndParsePartition(t *testing.T) {
+	require.Equal(t, []interface{}{"us,east", int64(202504)}, splitAndParsePartition("('us,east', 202504)"))
+	require.Equal(t, []interface{}{"a,b"}, splitAndParsePartition("'a,b'"))
+	require.Equal(t, []interface{}{`(foo)`, int64(1)}, splitAndParsePartition("('(foo)', 1)"))
+	require.Equal(t, []interface{}{int64(202504), "2025-04-16"}, splitAndParsePartition("(202504,'2025-04-16')"))
+	require.Equal(t, []interface{}{int64(1), int64(2)}, splitAndParsePartition("(1,2"))
+	require.Equal(t, []interface{}{int64(3), int64(4)}, splitAndParsePartition("3,4)"))
+	require.Equal(t, []interface{}{int64(1), ""}, splitAndParsePartition("(1,)"))
+	require.Equal(t, []interface{}{"", int64(1)}, splitAndParsePartition("(,1)"))
+	require.Equal(t, []interface{}{"", ""}, splitAndParsePartition(","))
+	require.Equal(t, []interface{}{""}, splitAndParsePartition(""))
+	require.Equal(t, []interface{}{"O'Reilly", int64(202504)}, splitAndParsePartition("(O'Reilly,202504)"))
+	require.Equal(t, []interface{}{"O'Reilly", "us,east"}, splitAndParsePartition("O'Reilly, 'us,east'"))
+	require.Equal(t, []interface{}{"O''Reilly,east", int64(202504)}, splitAndParsePartition("('O''Reilly,east', 202504)"))
+}
+
+func TestExtractPartitionComponents(t *testing.T) {
+	require.Equal(t, []string{"year_month", "toString(event_date)"}, extractPartitionComponents("(year_month, toString(event_date))"))
+	require.Equal(t, []string{"(x % 4) + intDiv(y, 10)"}, extractPartitionComponents("(x % 4) + intDiv(y, 10)"))
+	require.Equal(t, []string{"`a,b`", "`c\\`d`"}, extractPartitionComponents("(`a,b`, `c\\`d`)"))
+}
