@@ -828,6 +828,20 @@ EOT
 
 fi
 
+# 26.12+ keeps parts < 1GiB on object disks in packed storage (data.packed), FREEZE re-packs them into new blobs,
+# clickhouse-backup does not support that yet, keep full part storage until it does
+if [[ "$CLICKHOUSE_VERSION" == "head" || "${CLICKHOUSE_VERSION}" =~ ^26\.1[2-9] || "${CLICKHOUSE_VERSION}" =~ ^2[7-9]\.[0-9]+ || "${CLICKHOUSE_VERSION}" =~ ^[3-9] ]]; then
+
+cat <<EOT > /etc/clickhouse-server/config.d/merge_tree_object_storage_full_parts.xml
+<yandex>
+    <merge_tree>
+        <min_bytes_for_full_part_storage_on_object_storage>0</min_bytes_for_full_part_storage_on_object_storage>
+    </merge_tree>
+</yandex>
+EOT
+
+fi
+
 
 if [[ "${CLICKHOUSE_VERSION}" =~ ^20\.[1-3] ]]; then
 
