@@ -181,7 +181,7 @@ func (b *Backuper) Upload(backupName string, deleteSource bool, diffFrom, diffFr
 		return errors.Wrap(err, "one of upload table go-routine return error")
 	}
 
-	return b.uploadEpilogue(ctx, backupName, deleteSource, tablesForUpload, backupMetadata, disks, compressedDataSize, metadataSize, doUploadData, schemaOnly, rbacOnly, configsOnly, namedCollectionsOnly, backupVersion, startUpload)
+	return b.uploadEpilogue(ctx, backupName, deleteSource, tablesForUpload, backupMetadata, disks, compressedDataSize, metadataSize, doUploadData, schemaOnly, rbacOnly, configsOnly, namedCollectionsOnly, backupVersion, startUpload, prologue.cachedUploadDate)
 }
 
 // uploadPrologueResult holds everything the upload table loop and uploadEpilogue need
@@ -193,6 +193,8 @@ type uploadPrologueResult struct {
 	// partitions are reset for embedded backups
 	partitions           []string
 	backupExistsOnRemote bool
+	// cached upload date of the complete remote backup which is uploaded again with --resume, zero otherwise
+	cachedUploadDate time.Time
 }
 
 // uploadPrologue prepares local backup, remote destination and table list for upload,
@@ -225,6 +227,7 @@ func (b *Backuper) uploadPrologue(ctx context.Context, backupName, diffFrom, dif
 		return nil, errors.Wrap(err, "b.dst.BackupList return error")
 	}
 	backupExistsOnRemote := false
+	cachedUploadDate := time.Time{}
 	for i := range remoteBackups {
 		if backupName == remoteBackups[i].BackupName {
 			// the nodes of an embedded ON CLUSTER backup share one remote backup folder: a worker joins it, and the initiator
@@ -238,6 +241,10 @@ func (b *Backuper) uploadPrologue(ctx context.Context, backupName, diffFrom, dif
 			}
 
 			log.Warn().Msgf("'%s' already exists on remote, will try to resume upload", backupName)
+			// `.backup` without metadata.json is cached as a cloud backup, its upload is not complete yet
+			if remoteBackups[i].Broken == "" && remoteBackups[i].DataFormat != storage.CloudBackupDataFormat {
+				cachedUploadDate = remoteBackups[i].UploadDate
+			}
 		}
 	}
 	backupMetadata, err := b.ReadBackupMetadataLocal(ctx, backupName)
@@ -286,6 +293,7 @@ func (b *Backuper) uploadPrologue(ctx context.Context, backupName, diffFrom, dif
 		tablesForUploadFromDiff: tablesForUploadFromDiff,
 		partitions:              partitions,
 		backupExistsOnRemote:    backupExistsOnRemote,
+		cachedUploadDate:        cachedUploadDate,
 	}, nil
 }
 
@@ -377,7 +385,7 @@ func (b *Backuper) uploadOneTable(ctx context.Context, backupName string, delete
 
 // uploadEpilogue uploads rbac/configs/named collections, embedded .backup, remote metadata.json and manifest,
 // then applies remote/local retention and optionally removes the local source backup
-func (b *Backuper) uploadEpilogue(ctx context.Context, backupName string, deleteSource bool, tablesForUpload ListOfTables, backupMetadata *metadata.BackupMetadata, disks []clickhouse.Disk, compressedDataSize, metadataSize int64, doUploadData, schemaOnly, rbacOnly, configsOnly, namedCollectionsOnly bool, backupVersion string, startUpload time.Time) error {
+func (b *Backuper) uploadEpilogue(ctx context.Context, backupName string, deleteSource bool, tablesForUpload ListOfTables, backupMetadata *metadata.BackupMetadata, disks []clickhouse.Disk, compressedDataSize, metadataSize int64, doUploadData, schemaOnly, rbacOnly, configsOnly, namedCollectionsOnly bool, backupVersion string, startUpload, uploadDate time.Time) error {
 	var err error
 	if b.EmbeddedOnClusterWorker {
 		// rbac, configs, named collections, .backup, metadata.json, the manifest and the remote retention belong to the
@@ -487,10 +495,18 @@ func (b *Backuper) uploadEpilogue(ctx context.Context, backupName string, delete
 
 	// cache the new backup, otherwise BackupList(parseMetadata=false) sorts it first and metrics describe the previous one,
 	// https://github.com/Altinity/clickhouse-backup/issues/1755
-	if metadataFile, statErr := b.statUploadedFile(ctx, remoteBackupMetaFile); statErr != nil {
-		log.Warn().Msgf("can't stat %s error: %v", remoteBackupMetaFile, statErr)
-	} else if cacheErr := b.dst.UpdateMetadataCacheEntry(ctx, storage.Backup{BackupMetadata: *backupMetadata, UploadDate: metadataFile.LastModified()}); cacheErr != nil {
-		log.Warn().Msgf("can't update metadata cache for %s error: %v", backupName, cacheErr)
+	// uploadDate is not zero when --resume uploads metadata.json of the complete backup again, it shall not look like a new one
+	if uploadDate.IsZero() {
+		if metadataFile, statErr := b.statUploadedFile(ctx, remoteBackupMetaFile); statErr != nil {
+			log.Warn().Msgf("can't stat %s error: %v", remoteBackupMetaFile, statErr)
+		} else {
+			uploadDate = metadataFile.LastModified()
+		}
+	}
+	if !uploadDate.IsZero() {
+		if cacheErr := b.dst.UpdateMetadataCacheEntry(ctx, storage.Backup{BackupMetadata: *backupMetadata, UploadDate: uploadDate}); cacheErr != nil {
+			log.Warn().Msgf("can't update metadata cache for %s error: %v", backupName, cacheErr)
+		}
 	}
 
 	// the state file lives inside the local backup directory which retention below can remove

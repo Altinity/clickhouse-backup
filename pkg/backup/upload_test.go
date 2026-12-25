@@ -347,7 +347,7 @@ func TestUploadedBackupIsLastInListWithoutParse(t *testing.T) {
 	_, err := b.dst.BackupList(ctx, true, "")
 	require.NoError(t, err)
 
-	require.NoError(t, b.uploadEpilogue(ctx, "backup2", false, nil, &metadata.BackupMetadata{BackupName: "backup2"}, nil, 100, 0, false, false, false, false, false, "test", time.Now()))
+	require.NoError(t, b.uploadEpilogue(ctx, "backup2", false, nil, &metadata.BackupMetadata{BackupName: "backup2"}, nil, 100, 0, false, false, false, false, false, "test", time.Now(), time.Time{}))
 
 	backupList, err := b.dst.BackupList(ctx, false, "")
 	require.NoError(t, err)
