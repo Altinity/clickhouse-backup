@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -336,4 +337,49 @@ func TestMarkDuplicatedPartsDiffWithChecksumsOnly(t *testing.T) {
 		"all_2_2_0": false, // content changed
 		"all_3_3_0": false, // checksums.txt absent in the local backup
 	}, required)
+}
+
+// topLevelRemoteMock lists only backup folders, like Walk("/", false) on a real remote storage
+type topLevelRemoteMock struct{ *rebaseRemoteMock }
+
+func (m topLevelRemoteMock) Walk(ctx context.Context, _ string, _ bool, fn func(context.Context, storage.RemoteFile) error) error {
+	folders := map[string]struct{}{}
+	for key := range m.files {
+		folder, _, _ := strings.Cut(key, "/")
+		folders[folder] = struct{}{}
+	}
+	for folder := range folders {
+		if err := fn(ctx, rebaseMockFile{name: folder + "/"}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// backup metrics take the last entry of BackupList with parseMetadata=false, https://github.com/Altinity/clickhouse-backup/issues/1755
+func TestUploadedBackupIsLastInListWithoutParse(t *testing.T) {
+	ctx := context.Background()
+	b := NewBackuper(&config.Config{
+		General: config.GeneralConfig{RemoteStorage: "s3", RetriesOnFailure: 1, RetriesDuration: time.Millisecond},
+		S3:      config.S3Config{CompressionFormat: "tar"},
+	})
+	// unique Kind per test: BackupList caches metadata in os.TempDir() keyed by Kind()
+	mock := &rebaseRemoteMock{kind: "upload-unit-" + t.Name(), files: map[string][]byte{
+		"backup1/metadata.json": []byte(`{"backup_name":"backup1"}`),
+	}}
+	cacheFile := path.Join(os.TempDir(), ".clickhouse-backup-metadata.cache."+mock.kind)
+	require.NoError(t, os.RemoveAll(cacheFile))
+	t.Cleanup(func() { _ = os.Remove(cacheFile) })
+	b.dst = &storage.BackupDestination{RemoteStorage: topLevelRemoteMock{mock}}
+	_, err := b.dst.BackupList(ctx, true, "")
+	require.NoError(t, err)
+
+	require.NoError(t, b.uploadEpilogue(ctx, "backup2", false, nil, &metadata.BackupMetadata{BackupName: "backup2"}, nil, 100, 0, false, false, false, false, false, "test", time.Now(), time.Time{}))
+
+	backupList, err := b.dst.BackupList(ctx, false, "")
+	require.NoError(t, err)
+	require.Len(t, backupList, 2)
+	require.Equal(t, "backup2", backupList[1].BackupName)
+	require.Equal(t, uint64(100), backupList[1].GetFullSize())
+	require.Equal(t, time.Unix(1, 0).Unix(), backupList[1].UploadDate.Unix())
 }

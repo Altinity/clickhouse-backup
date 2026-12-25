@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -90,6 +91,64 @@ func TestServerAPI(t *testing.T) {
 	testAPIBackupActionsSkipCommands(t, r, env)
 
 	env.DockerExecNoError(r, "clickhouse-backup", "pkill", "-n", "-f", "clickhouse-backup")
+}
+
+// TestServerAPILastRemoteBackupMetrics checks that remote metrics describe the backup which was just uploaded, not the previous one,
+// nothing in the test shall list remote backups between create_remote and /metrics, https://github.com/Altinity/clickhouse-backup/issues/1755
+func TestServerAPILastRemoteBackupMetrics(t *testing.T) {
+	env, r := NewTestEnvironment(t)
+	defer env.Cleanup(t, r)
+	env.connectWithWait(t, r, 0*time.Second, 1*time.Second, 1*time.Minute)
+	r.NoError(env.DockerCP("configs/config-s3.yml", "clickhouse-backup:/etc/clickhouse-backup/config.yml"))
+	env.InstallDebIfNotExists(r, "clickhouse-backup", "curl", "jq")
+
+	dbName := "test_api_last_remote_metrics"
+	r.NoError(env.dropDatabase(dbName, true))
+	env.queryWithNoError(t, r, "CREATE DATABASE "+dbName)
+	env.queryWithNoError(t, r, "CREATE TABLE "+dbName+".t1 (id UInt64) ENGINE=MergeTree() ORDER BY id")
+
+	env.DockerExecBackgroundNoError(r, "clickhouse-backup", "bash", "-ce", "BACKUPS_TO_KEEP_LOCAL=0 BACKUPS_TO_KEEP_REMOTE=0 clickhouse-backup server &>>/tmp/clickhouse-backup-server.log")
+	defer func() {
+		_ = env.DockerExec("clickhouse-backup", "pkill", "-n", "-f", "clickhouse-backup")
+	}()
+	waitForAPIServerReady(r, env, 30*time.Second)
+
+	metricValue := func(name string) float64 {
+		out, err := env.DockerExecOut("clickhouse-backup", "bash", "-ce", "curl -sfL http://localhost:7171/metrics | grep '^"+name+" ' | cut -d ' ' -f 2")
+		r.NoError(err, "%s\nunexpected GET /metrics error: %v", out, err)
+		value, err := strconv.ParseFloat(strings.TrimSpace(out), 64)
+		r.NoError(err)
+		return value
+	}
+	backupNames := []string{"last_metrics_1", "last_metrics_2", "last_metrics_3"}
+	prevSize, prevFinish := float64(0), float64(0)
+	for _, backupName := range backupNames {
+		// every next backup is bigger than the previous one
+		env.queryWithNoError(t, r, "INSERT INTO "+dbName+".t1 SELECT rand64() FROM system.numbers LIMIT 10000")
+		out, err := env.DockerExecOut("clickhouse-backup", "bash", "-ce", fmt.Sprintf("curl -sfL -XPOST 'http://localhost:7171/backup/create_remote?table=%s.*&name=%s'", dbName, backupName))
+		r.NoError(err, "%s\nunexpected POST /backup/create_remote error: %v\n%s", out, err, apiServerLogTailOnError(env, err))
+		waitForAPIOperationStatus(r, env, parseAPIOperationID(r, out), "create_remote", 120*time.Second)
+
+		size, finish := metricValue("clickhouse_backup_last_backup_size_remote"), metricValue("clickhouse_backup_last_create_remote_finish")
+		r.Greater(size, prevSize, "last_backup_size_remote after %s", backupName)
+		r.Greater(finish, prevFinish, "last_create_remote_finish after %s", backupName)
+		prevSize, prevFinish = size, finish
+		// last_create_remote_finish has 1 second precision
+		time.Sleep(time.Second)
+	}
+
+	// --resume uploads metadata.json of the complete backup again, the old backup shall not become the last one
+	out, err := env.DockerExecOut("clickhouse-backup", "bash", "-ce", fmt.Sprintf("curl -sfL -XPOST 'http://localhost:7171/backup/upload/%s?resume=1'", backupNames[0]))
+	r.NoError(err, "%s\nunexpected POST /backup/upload error: %v\n%s", out, err, apiServerLogTailOnError(env, err))
+	waitForAPIOperationStatus(r, env, parseAPIOperationID(r, out), "upload", 120*time.Second)
+	r.Equal(prevSize, metricValue("clickhouse_backup_last_backup_size_remote"), "last_backup_size_remote after resume")
+	r.Equal(prevFinish, metricValue("clickhouse_backup_last_create_remote_finish"), "last_create_remote_finish after resume")
+
+	for _, backupName := range backupNames {
+		env.DockerExecNoError(r, "clickhouse-backup", "clickhouse-backup", "delete", "remote", backupName)
+		env.DockerExecNoError(r, "clickhouse-backup", "clickhouse-backup", "delete", "local", backupName)
+	}
+	r.NoError(env.dropDatabase(dbName, true))
 }
 
 // TestServerAPIRebase covers the `rebase` command over the REST API: the
