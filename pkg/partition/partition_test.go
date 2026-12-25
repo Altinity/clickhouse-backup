@@ -67,6 +67,12 @@ func TestSplitAndParsePartition(t *testing.T) {
 	require.Equal(t, [][]interface{}{{"\xff", int64(1)}}, parsePartitionArg("(\xff,1)"))
 	require.Equal(t, [][]interface{}{{"\xffa,b", int64(1)}}, parsePartitionArg("('\xffa,b',1)"))
 	require.Equal(t, [][]interface{}{{"'unterminated,1"}}, parsePartitionArg("('unterminated,1)"))
+	// a quoted value keeps its text when the text of the parsed number differs
+	for _, value := range []string{"007", "+1", "-0", "1.10", "1.5", "1e5", "inf", "NaN", "12345678901234567890"} {
+		require.Equal(t, [][]interface{}{{value, int64(1)}}, parsePartitionArg("('"+value+"',1)"))
+	}
+	require.Equal(t, [][]interface{}{{int64(2025), int64(-1)}}, parsePartitionArg("('2025','-1')"))
+	require.Equal(t, [][]interface{}{{int64(7), 1.1}}, parsePartitionArg("(007,1.10)"))
 }
 
 // GetPartitionIdAndName accepts a tuple with and without outer parentheses
