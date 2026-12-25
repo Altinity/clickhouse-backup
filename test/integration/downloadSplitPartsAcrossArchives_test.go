@@ -33,7 +33,7 @@ func TestDownloadSplitPartsAcrossArchives(t *testing.T) {
 	root := "local/clickhouse/" + cfgPath
 	const mcAliasCmd = "mc alias set local https://localhost:9000 access_key it_is_my_super_secret_key >/dev/null 2>&1"
 
-	suffix := fmt.Sprintf("%s_%d", strings.ReplaceAll(chVersion, ".", "_"), time.Now().UnixNano())
+	suffix := fmt.Sprintf("%s_%d", strings.NewReplacer(".", "_", "-", "_").Replace(chVersion), time.Now().UnixNano())
 	dbName := "test_split_parts_" + suffix
 	tableShort := "t"
 	tableName := dbName + "." + tableShort

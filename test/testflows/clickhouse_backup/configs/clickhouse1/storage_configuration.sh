@@ -19,6 +19,8 @@ cat <<EOT > /etc/clickhouse-server/config.d/storage.xml
             <encrypted_disk>
                 <type>encrypted</type>
                 <disk>simple_disk</disk>
+                <!-- 26.12+ rejects disks of one policy sharing a path, ClickHouse 215c3cb9610 -->
+                <path>encrypted/</path>
                 <key>_16_ascii_chars_</key>
             </encrypted_disk>
         </disks>

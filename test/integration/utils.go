@@ -1180,6 +1180,9 @@ func compareVersion(v1, v2 string) int {
 	if v2 == "head" {
 		return -1
 	}
+	// image tag suffix, 26.12-ubuntu is not a valid semver and would compare lower than any version
+	v1, _, _ = strings.Cut(v1, "-")
+	v2, _, _ = strings.Cut(v2, "-")
 	v1 = "v" + v1
 	v2 = "v" + v2
 	if strings.Count(v1, ".") > 2 {

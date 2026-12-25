@@ -98,6 +98,10 @@ def window_view(self):
     """Test that window view is handled properly by clickhouse-backup.
     """
     base_table_name = self.context.views_base_name
+    # compare numerically, '26.12' < '26.9' as strings, CLICKHOUSE_VERSION may have an image tag suffix (26.12-ubuntu)
+    version = os.environ.get('CLICKHOUSE_VERSION', '24.3').split('-')[0]
+    if version == 'head' or tuple(int(x) for x in version.split('.')[:2]) >= (26, 9):
+        skip("26.9+ WINDOW VIEW was removed")
     if os.environ.get('CLICKHOUSE_VERSION', '24.3') >= '24.3':
         create_query = f"CREATE WINDOW VIEW {base_table_name}_wview " \
                        f"ENGINE AggregatingMergeTree() ORDER BY t AS SELECT count(Version) v, tumbleStart(w_id) t " \
