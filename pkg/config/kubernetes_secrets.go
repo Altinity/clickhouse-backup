@@ -2,6 +2,7 @@ package config
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"reflect"
@@ -20,6 +21,9 @@ import (
 // The prefix is reserved: any string config value starting with it must be a valid
 // "kubernetes/[namespace/]secretName/keyName" reference.
 const k8sSecretPrefix = "kubernetes/"
+
+// errKubernetesSecretUnavailable - secret can't be fetched, unlike an invalid ref it is not an error in the config itself
+var errKubernetesSecretUnavailable = errors.New("kubernetes secret unavailable")
 
 // parseKubernetesSecretRef splits a "kubernetes/[namespace/]secretName/keyName" value,
 // using defaultNamespace when the reference omits the namespace.
@@ -74,7 +78,7 @@ func walkSecretRefs(ctx context.Context, v reflect.Value, client kubernetes.Inte
 		}
 		secret, err := getSecretMemoized(ctx, client, memo, namespace, secretName)
 		if err != nil {
-			return fmt.Errorf("kubernetes secret ref %q: %w", value, err)
+			return fmt.Errorf("kubernetes secret ref %q: %w: %w", value, errKubernetesSecretUnavailable, err)
 		}
 		data, ok := secret.Data[secretKey]
 		if !ok {
@@ -165,7 +169,7 @@ func applyKubernetesSecretRefs(cfg *Config) error {
 	defer cancel()
 	client, defaultNamespace, err := newKubernetesClient(ctx)
 	if err != nil {
-		return fmt.Errorf("can't init kubernetes client to resolve secret refs: %w", err)
+		return fmt.Errorf("can't init kubernetes client to resolve secret refs: %w: %w", errKubernetesSecretUnavailable, err)
 	}
 	return resolveKubernetesSecrets(ctx, cfg, client, defaultNamespace)
 }

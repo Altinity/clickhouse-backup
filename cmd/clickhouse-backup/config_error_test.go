@@ -7,13 +7,15 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/Altinity/clickhouse-backup/v2/pkg/config"
 )
 
-// the API server re-enters these commands in its own process, a config which can't be loaded
+// the API server re-enters these commands in its own process, wrong --env of the command
 // shall fail only the command, not exit, https://github.com/Altinity/clickhouse-backup/issues/1763
-func TestBrokenConfigFailsOnlyTheCommand(t *testing.T) {
+func TestInvalidEnvFailsOnlyTheCommand(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "config.yml")
-	require.NoError(t, os.WriteFile(configPath, []byte("general: ["), 0600))
+	require.NoError(t, os.WriteFile(configPath, []byte("general:\n  remote_storage: none\n"), 0600))
 	for _, command := range [][]string{
 		{"tables"},
 		{"create"},
@@ -30,7 +32,7 @@ func TestBrokenConfigFailsOnlyTheCommand(t *testing.T) {
 		{"clean"},
 	} {
 		args := append([]string{"clickhouse-backup", "-c", configPath, "--command-id", "1"}, command...)
-		err := newRootCommand().Run(context.Background(), args)
-		require.ErrorContains(t, err, "can't parse config file", command[0])
+		err := newRootCommand().Run(context.Background(), append(args, "--env=S3_CONCURRENCY=abc"))
+		require.ErrorIs(t, err, config.ErrInvalidEnvOverride, command[0])
 	}
 }

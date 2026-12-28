@@ -1160,15 +1160,15 @@ func GetConfigFromCli(ctx *cli.Command) (*Config, error) {
 	}
 	configPath := GetConfigPath(ctx)
 	cfg, err := LoadConfig(configPath)
-	// --env stays in the process environment, so config reloads of long-lived `watch` and `server` see it with plain LoadConfig,
-	// only commands re-entered from the API server restore it, their own --env shall not leak into the server process.
-	// A failed load restores it too, the server process shall not keep a value which it can't load
-	if err != nil || ctx.Int("command-id") != status.NotFromAPI {
-		RestoreEnvVars(oldEnvValues)
-	}
-	// no log.Fatal here, the API server re-enters commands in its own process
 	if err != nil {
-		return nil, err
+		// the server process shall not keep --env values which it can't load
+		RestoreEnvVars(oldEnvValues)
+		return nil, configLoadError(configPath, err, len(oldEnvValues) > 0)
+	}
+	// --env stays in the process environment, so config reloads of long-lived `watch` and `server` see it with plain LoadConfig,
+	// only commands re-entered from the API server restore it, their own --env shall not leak into the server process
+	if ctx.Int("command-id") != status.NotFromAPI {
+		RestoreEnvVars(oldEnvValues)
 	}
 	// `restore`/`restore_remote` expose --rebind-replica-path-if-exists to override the config value per invocation.
 	// Only override when passed as true, so the flag's default `false` doesn't clobber a `true` from the config file.
@@ -1191,6 +1191,27 @@ func GetConfigFromCli(ctx *cli.Command) (*Config, error) {
 		cfg.General.AllowMissingFilesOnDownload = true
 	}
 	return cfg, nil
+}
+
+// ErrInvalidEnvOverride - config can't be loaded only because of --env values of the command
+var ErrInvalidEnvOverride = errors.New("invalid --env")
+
+// configLoadError returns only the errors which are not caused by the config itself: wrong --env of the command and
+// unavailable kubernetes secrets, they shall fail the command and not the API server which re-enters commands in its own process.
+// Invalid config is always fatal, also for a running API server, to make the misconfiguration visible as CrashLoopBackOff
+// or a failed systemd unit, https://github.com/Altinity/clickhouse-backup/issues/1763
+func configLoadError(configPath string, err error, envOverridden bool) error {
+	if envOverridden && !errors.Is(err, errKubernetesSecretUnavailable) {
+		_, configErr := LoadConfig(configPath)
+		if configErr == nil {
+			return fmt.Errorf("%w: %w", ErrInvalidEnvOverride, err)
+		}
+		err = configErr
+	}
+	if !errors.Is(err, errKubernetesSecretUnavailable) {
+		log.Fatal().Stack().Err(err).Send()
+	}
+	return err
 }
 
 func GetConfigPath(ctx *cli.Command) string {

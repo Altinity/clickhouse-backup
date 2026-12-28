@@ -433,7 +433,7 @@ func (api *APIServer) actions(w http.ResponseWriter, r *http.Request) {
 		case "clean":
 			actionsResults, err = api.actionsCleanHandler(row, args, actionsResults)
 			if err != nil {
-				api.writeError(w, http.StatusInternalServerError, row.Command, err)
+				api.writeError(w, actionsErrorStatus(err), row.Command, err)
 				return
 			}
 		case "clean_local_broken":
@@ -463,13 +463,13 @@ func (api *APIServer) actions(w http.ResponseWriter, r *http.Request) {
 		case "tables":
 			actionsResults, err = api.actionsTablesHandler(row, args, actionsResults)
 			if err != nil {
-				api.writeError(w, http.StatusInternalServerError, row.Command, err)
+				api.writeError(w, actionsErrorStatus(err), row.Command, err)
 				return
 			}
 		case "delete":
 			actionsResults, err = api.actionsDeleteHandler(row, args, actionsResults)
 			if err != nil {
-				api.writeError(w, http.StatusInternalServerError, row.Command, err)
+				api.writeError(w, actionsErrorStatus(err), row.Command, err)
 				return
 			}
 		default:
@@ -478,6 +478,14 @@ func (api *APIServer) actions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	api.sendJSONEachRow(w, http.StatusOK, actionsResults)
+}
+
+// actionsErrorStatus - wrong --env is an error of the request, not of the server
+func actionsErrorStatus(err error) int {
+	if errors.Is(err, config.ErrInvalidEnvOverride) {
+		return http.StatusBadRequest
+	}
+	return http.StatusInternalServerError
 }
 
 // hasActionsConfigFlag detects the persistent `--config`/`-c` flag in a /backup/actions command,
