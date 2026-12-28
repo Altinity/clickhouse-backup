@@ -39,6 +39,8 @@ cat > /etc/clickhouse-server/config.d/zz_issue_1568.xml <<'XML'
         <disk>s3_1568</disk>
         <path>/var/lib/clickhouse/filesystem_caches/s3_1568_cache/</path>
         <max_size>67108864</max_size>
+        <!-- 26.12+ SLRU cache rejects a segment larger than its smallest queue, default 32Mi > 0.4*64Mi -->
+        <max_file_segment_size>4194304</max_file_segment_size>
       </s3_1568_cache>
     </disks>
     <policies>

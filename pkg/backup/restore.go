@@ -13,6 +13,7 @@ import (
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"maps"
 	"math/rand"
 	"net/url"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -188,11 +190,7 @@ func (b *Backuper) objectDiskRestoreReason(disks []clickhouse.Disk, backupMetada
 		}
 	}
 	// map iteration order is random, keep the reported disks stable for the same backup
-	backupDiskNames := make([]string, 0, len(backupMetadata.DiskTypes))
-	for diskName := range backupMetadata.DiskTypes {
-		backupDiskNames = append(backupDiskNames, diskName)
-	}
-	sort.Strings(backupDiskNames)
+	backupDiskNames := slices.Sorted(maps.Keys(backupMetadata.DiskTypes))
 	missingObjectDisks := make([]string, 0, len(backupDiskNames))
 	for _, diskName := range backupDiskNames {
 		diskType := backupMetadata.DiskTypes[diskName]
@@ -1434,31 +1432,9 @@ func (b *Backuper) restoreNamedCollections(backupName string) error {
 				continue
 			}
 
-			re := regexp.MustCompile(`(?i)CREATE\s+NAMED\s+COLLECTION\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(]+)`)
-			matches := re.FindStringSubmatch(sqlQuery)
-			if len(matches) < 2 {
-				return errors.Errorf("could not extract collection name from: %s, %s skipping", jsonlFile, sqlQuery)
+			if err := b.restoreNamedCollectionSQL(ctx, sqlQuery, jsonlFile, " skipping", "Restored SQL named collection from jsonl: %s"); err != nil {
+				return err
 			}
-			collectionName := matches[1]
-
-			// Drop existing collection first
-			dropQuery := fmt.Sprintf("DROP NAMED COLLECTION IF EXISTS %s", collectionName)
-			if b.cfg.General.RestoreSchemaOnCluster != "" {
-				dropQuery += fmt.Sprintf(" ON CLUSTER '%s'", b.cfg.General.RestoreSchemaOnCluster)
-			}
-			if err := b.ch.QueryContext(ctx, dropQuery); err != nil {
-				return errors.Wrapf(err, "failed to drop named collection %s", collectionName)
-			}
-
-			// Create new collection
-			if b.cfg.General.RestoreSchemaOnCluster != "" {
-				sqlQuery = strings.Replace(sqlQuery, " AS ", fmt.Sprintf(" ON CLUSTER '%s' AS ", b.cfg.General.RestoreSchemaOnCluster), 1)
-			}
-			if err := b.ch.QueryContext(ctx, sqlQuery); err != nil {
-				return errors.Wrapf(err, "failed to create named collection %s", collectionName)
-			}
-
-			log.Info().Msgf("Restored SQL named collection from jsonl: %s", collectionName)
 			if readErr == io.EOF {
 				break
 			}
@@ -1493,35 +1469,41 @@ func (b *Backuper) restoreNamedCollections(backupName string) error {
 			continue
 		}
 
-		// Extract collection name from CREATE NAMED COLLECTION statement
-		// Expected format: CREATE NAMED COLLECTION [IF NOT EXISTS] name [ON CLUSTER cluster_name] AS ...
-		re := regexp.MustCompile(`(?i)CREATE\s+NAMED\s+COLLECTION\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(]+)`)
-		matches := re.FindStringSubmatch(sqlQuery)
-		if len(matches) < 2 {
-			return errors.Errorf("could not extract collection name from: %s, %s", sqlFile, sqlQuery)
+		if err := b.restoreNamedCollectionSQL(ctx, sqlQuery, sqlFile, "", "Restored SQL named collection: %s"); err != nil {
+			return err
 		}
-		collectionName := matches[1]
-
-		// Drop existing collection first
-		dropQuery := fmt.Sprintf("DROP NAMED COLLECTION IF EXISTS %s", collectionName)
-		if b.cfg.General.RestoreSchemaOnCluster != "" {
-			dropQuery += fmt.Sprintf(" ON CLUSTER '%s'", b.cfg.General.RestoreSchemaOnCluster)
-		}
-		if err := b.ch.QueryContext(ctx, dropQuery); err != nil {
-			return errors.Wrapf(err, "failed to drop named collection %s", collectionName)
-		}
-
-		// Create new collection
-		if b.cfg.General.RestoreSchemaOnCluster != "" {
-			sqlQuery = strings.Replace(sqlQuery, " AS ", fmt.Sprintf(" ON CLUSTER '%s' AS ", b.cfg.General.RestoreSchemaOnCluster), 1)
-		}
-		if err := b.ch.QueryContext(ctx, sqlQuery); err != nil {
-			return errors.Wrapf(err, "failed to create named collection %s", collectionName)
-		}
-
-		log.Info().Msgf("Restored SQL named collection: %s", collectionName)
 	}
 
+	return nil
+}
+
+// restoreNamedCollectionSQL extracts the collection name from a CREATE NAMED COLLECTION
+// query, drops the existing collection, recreates it and logs the restored name.
+// source names the file the query came from; extractErrSuffix and logMessage keep the
+// wording of the two callers.
+func (b *Backuper) restoreNamedCollectionSQL(ctx context.Context, sqlQuery, source, extractErrSuffix, logMessage string) error {
+	re := regexp.MustCompile(`(?i)CREATE\s+NAMED\s+COLLECTION\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(]+)`)
+	matches := re.FindStringSubmatch(sqlQuery)
+	if len(matches) < 2 {
+		return errors.Errorf("could not extract collection name from: %s, %s"+extractErrSuffix, source, sqlQuery)
+	}
+	collectionName := matches[1]
+	// Drop existing collection first
+	dropQuery := fmt.Sprintf("DROP NAMED COLLECTION IF EXISTS %s", collectionName)
+	if b.cfg.General.RestoreSchemaOnCluster != "" {
+		dropQuery += fmt.Sprintf(" ON CLUSTER '%s'", b.cfg.General.RestoreSchemaOnCluster)
+	}
+	if err := b.ch.QueryContext(ctx, dropQuery); err != nil {
+		return errors.Wrapf(err, "failed to drop named collection %s", collectionName)
+	}
+	// Create new collection
+	if b.cfg.General.RestoreSchemaOnCluster != "" {
+		sqlQuery = strings.Replace(sqlQuery, " AS ", fmt.Sprintf(" ON CLUSTER '%s' AS ", b.cfg.General.RestoreSchemaOnCluster), 1)
+	}
+	if err := b.ch.QueryContext(ctx, sqlQuery); err != nil {
+		return errors.Wrapf(err, "failed to create named collection %s", collectionName)
+	}
+	log.Info().Msgf(logMessage, collectionName)
 	return nil
 }
 
@@ -1644,6 +1626,20 @@ func (b *Backuper) decryptNamedCollectionData(data []byte, keyHex string) ([]byt
 // sipHash128Keyed computes 128-bit SipHash (2-4) for the given data and 128-bit key (k0,k1).
 // It returns (lo, hi) where ClickHouse serializes them as little-endian UInt64 (lo first, hi second).
 func sipHash128Keyed(k0, k1 uint64, data []byte) (uint64, uint64) {
+	v0, v1, v2, v3 := sipHashCore24(k0, k1, data)
+	return v0 ^ v1, v2 ^ v3
+}
+
+// sipHash64 computes 64-bit SipHash(2-4) with the given 128-bit key (k0,k1).
+// ClickHouse's sipHash64() uses k0=k1=0 by default.
+func sipHash64(k0, k1 uint64, data []byte) uint64 {
+	v0, v1, v2, v3 := sipHashCore24(k0, k1, data)
+	return v0 ^ v1 ^ v2 ^ v3
+}
+
+// sipHashCore24 runs the shared SipHash-2-4 pipeline for both output widths and returns
+// the finalized state; the callers only differ in how they fold v0..v3.
+func sipHashCore24(k0, k1 uint64, data []byte) (uint64, uint64, uint64, uint64) {
 	// Initialization as in SipHash spec
 	v0 := uint64(0x736f6d6570736575) ^ k0
 	v1 := uint64(0x646f72616e646f6d) ^ k1
@@ -1699,65 +1695,7 @@ func sipHash128Keyed(k0, k1 uint64, data []byte) (uint64, uint64) {
 	sipRound()
 	sipRound()
 
-	lo := v0 ^ v1
-	hi := v2 ^ v3
-	return lo, hi
-}
-
-// sipHash64 computes 64-bit SipHash(2-4) with the given 128-bit key (k0,k1).
-// ClickHouse's sipHash64() uses k0=k1=0 by default.
-func sipHash64(k0, k1 uint64, data []byte) uint64 {
-	v0 := uint64(0x736f6d6570736575) ^ k0
-	v1 := uint64(0x646f72616e646f6d) ^ k1
-	v2 := uint64(0x6c7967656e657261) ^ k0
-	v3 := uint64(0x7465646279746573) ^ k1
-
-	rotl := func(x uint64, b uint) uint64 { return (x << b) | (x >> (64 - b)) }
-	sipRound := func() {
-		v0 += v1
-		v1 = rotl(v1, 13)
-		v1 ^= v0
-		v0 = rotl(v0, 32)
-
-		v2 += v3
-		v3 = rotl(v3, 16)
-		v3 ^= v2
-
-		v0 += v3
-		v3 = rotl(v3, 21)
-		v3 ^= v0
-
-		v2 += v1
-		v1 = rotl(v1, 17)
-		v1 ^= v2
-		v2 = rotl(v2, 32)
-	}
-
-	n := len(data)
-	i := 0
-	for ; i+8 <= n; i += 8 {
-		m := binary.LittleEndian.Uint64(data[i : i+8])
-		v3 ^= m
-		sipRound()
-		sipRound()
-		v0 ^= m
-	}
-
-	var tail [8]byte
-	copy(tail[:], data[i:])
-	tail[7] = byte(n)
-	m := binary.LittleEndian.Uint64(tail[:])
-	v3 ^= m
-	sipRound()
-	sipRound()
-	v0 ^= m
-
-	v2 ^= 0xff
-	sipRound()
-	sipRound()
-	sipRound()
-	sipRound()
-	return v0 ^ v1 ^ v2 ^ v3
+	return v0, v1, v2, v3
 }
 
 func (b *Backuper) restoreBackupRelatedDir(backupName, backupPrefixDir, destinationDir string, disks []clickhouse.Disk, skipPatterns []string) error {
@@ -1942,22 +1880,34 @@ func (b *Backuper) restoreSchemaEmbedded(ctx context.Context, backupName string,
 
 // createMappedDatabasesForEmbedded - RESTORE ... AS doesn't create mapped target database which is absent in backup,
 // create it like restoreSchemaRegular does, https://github.com/Altinity/clickhouse-backup/issues/1658
+// ensureDatabaseCreated creates the database of schema once, with the engine recorded in the
+// backup when the server supports it, and remembers it in isDatabaseCreated.
+func (b *Backuper) ensureDatabaseCreated(isDatabaseCreated common.EmptyMap, schema *metadata.TableMetadata, databaseEnginesForRestore map[string]string, version int) error {
+	if _, isCreated := isDatabaseCreated[schema.Database]; isCreated {
+		return nil
+	}
+	var createDbErr error
+	if version > 20008000 && databaseEnginesForRestore[schema.Database] != "" {
+		createDbErr = b.ch.CreateDatabaseWithEngine(schema.Database, databaseEnginesForRestore[schema.Database], b.cfg.General.RestoreSchemaOnCluster, version)
+	} else {
+		createDbErr = b.ch.CreateDatabase(schema.Database, b.cfg.General.RestoreSchemaOnCluster)
+	}
+	if createDbErr != nil {
+		return errors.Wrapf(createDbErr, "can't create database '%s'", schema.Database)
+	}
+	isDatabaseCreated[schema.Database] = struct{}{}
+	return nil
+}
+
 func (b *Backuper) createMappedDatabasesForEmbedded(tablesForRestore ListOfTables, databaseEnginesForRestore map[string]string, version int) error {
 	isDatabaseCreated := common.EmptyMap{}
 	for _, schema := range tablesForRestore {
-		if _, isCreated := isDatabaseCreated[schema.Database]; isCreated || schema.OriginalDatabase == "" || schema.OriginalDatabase == schema.Database {
+		if schema.OriginalDatabase == "" || schema.OriginalDatabase == schema.Database {
 			continue
 		}
-		var createDbErr error
-		if version > 20008000 && databaseEnginesForRestore[schema.Database] != "" {
-			createDbErr = b.ch.CreateDatabaseWithEngine(schema.Database, databaseEnginesForRestore[schema.Database], b.cfg.General.RestoreSchemaOnCluster, version)
-		} else {
-			createDbErr = b.ch.CreateDatabase(schema.Database, b.cfg.General.RestoreSchemaOnCluster)
+		if err := b.ensureDatabaseCreated(isDatabaseCreated, schema, databaseEnginesForRestore, version); err != nil {
+			return err
 		}
-		if createDbErr != nil {
-			return errors.Wrapf(createDbErr, "can't create database '%s'", schema.Database)
-		}
-		isDatabaseCreated[schema.Database] = struct{}{}
 	}
 	return nil
 }
@@ -2190,23 +2140,35 @@ func (b *Backuper) restoreSchemaRegular(ctx context.Context, tablesForRestore Li
 			kafkaKeeper.Close()
 		}
 	}()
+	innerTables := innerTablesOfViews(tablesForRestore, databaseEnginesForRestore, version)
 	for restoreRetries < totalRetries {
 		var notRestoredTables ListOfTables
 		for _, schema := range tablesForRestore {
-			if _, isCreated := isDatabaseCreated[schema.Database]; !isCreated {
-				var createDbErr error
-				if version > 20008000 && databaseEnginesForRestore[schema.Database] != "" {
-					createDbErr = b.ch.CreateDatabaseWithEngine(schema.Database, databaseEnginesForRestore[schema.Database], b.cfg.General.RestoreSchemaOnCluster, version)
-				} else {
-					createDbErr = b.ch.CreateDatabase(schema.Database, b.cfg.General.RestoreSchemaOnCluster)
-				}
-				if createDbErr != nil {
-					return errors.Wrapf(createDbErr, "can't create database '%s'", schema.Database)
-				}
-				isDatabaseCreated[schema.Database] = struct{}{}
+			// CREATE of the view makes an empty inner table, the inner table from the backup replaces it right after the view
+			if _, isInnerTable := innerTables[metadata.TableTitle{Database: schema.Database, Table: schema.Table}]; isInnerTable {
+				continue
+			}
+			if err := b.ensureDatabaseCreated(isDatabaseCreated, schema, databaseEnginesForRestore, version); err != nil {
+				return err
 			}
 			//materialized and window views should restore via ATTACH
 			b.replaceCreateToAttachForView(schema)
+			innerTable, _ := viewInnerTable(schema)
+			innerSchema := innerTables[innerTable]
+			targetEngine := ""
+			// since 26.12 ATTACH with a full definition is rejected for a view with an inner table (ClickHouse#131048)
+			if innerSchema != nil {
+				// CREATE names the inner table after the engine of the existing database, which can differ from the engine in the backup
+				if engineErr := b.ch.SelectSingleRow(ctx, &targetEngine, "SELECT engine FROM system.databases WHERE name=?", schema.Database); engineErr != nil {
+					return errors.Wrapf(engineErr, "can't get engine of database '%s'", schema.Database)
+				}
+				// CREATE inside ENGINE=Replicated database doesn't keep the UUID which binds the view to the inner table
+				if strings.HasPrefix(targetEngine, "Replicated") || strings.HasPrefix(innerTable.Table, ".inner.") != (targetEngine == "Ordinary" || targetEngine == "Memory") {
+					return errors.Errorf("can't restore materialized view `%s`.`%s`: database engine is %s, not the one in the backup, its inner table would not be `%s`", schema.Database, schema.Table, targetEngine, innerTable.Table)
+				}
+				schema.Query = strings.Replace(schema.Query, "ATTACH MATERIALIZED VIEW", "CREATE MATERIALIZED VIEW", 1)
+				schema.Query = addToInnerUUID(schema.Query, innerSchema.Query)
+			}
 			// inside ENGINE=Replicated database the initiator generates the table UUID and shares it with other replicas via database DDL log,
 			// so {uuid} in ReplicatedMergeTree path is already unique and the replica of dropped table is removed by replicated DROP TABLE,
 			// explicit zookeeper_path different from default_replica_path is rejected with code 36, https://github.com/Altinity/clickhouse-backup/issues/1611
@@ -2229,6 +2191,10 @@ func (b *Backuper) restoreSchemaRegular(ctx context.Context, tablesForRestore Li
 				Database: schema.Database,
 				Name:     schema.Table,
 			}, schema.Query, false, false, b.cfg.General.RestoreSchemaOnCluster, version, b.DefaultDataPath, schemaAsAttach, databaseEnginesForRestore[schema.Database])
+
+			if restoreErr == nil && innerSchema != nil {
+				restoreErr = b.replaceViewInnerTable(ctx, schema, innerSchema, targetEngine, version, schemaAsAttach)
+			}
 
 			if restoreErr != nil {
 				restoreRetries++
@@ -2253,8 +2219,80 @@ func (b *Backuper) restoreSchemaRegular(ctx context.Context, tablesForRestore Li
 	return nil
 }
 
+// viewInnerTable - name of the inner table which the materialized view has when it is created without `TO db.table`
+func viewInnerTable(view *metadata.TableMetadata) (metadata.TableTitle, bool) {
+	if !strings.HasPrefix(view.Query, "ATTACH MATERIALIZED VIEW") && !strings.HasPrefix(view.Query, "CREATE MATERIALIZED VIEW") {
+		return metadata.TableTitle{}, false
+	}
+	name := ".inner." + view.Table
+	if matches := uuidRE.FindStringSubmatch(view.Query); len(matches) > 0 {
+		name = ".inner_id." + matches[1]
+	}
+	return metadata.TableTitle{Database: view.Database, Table: name}, true
+}
+
+// innerTablesOfViews - since 26.12 (ClickHouse#131048) ATTACH with a full definition of a materialized view with an inner table is rejected,
+// returns inner tables of such views from tables, ClickHouse#131048 is not backported to 26.3, 26.8 and 26.11.
+// Replicated databases are skipped, CREATE there doesn't keep the UUID which binds the view to the inner table
+func innerTablesOfViews(tables ListOfTables, databaseEngines map[string]string, version int) map[metadata.TableTitle]*metadata.TableMetadata {
+	innerTables := map[metadata.TableTitle]*metadata.TableMetadata{}
+	if version < 26012000 {
+		return innerTables
+	}
+	exists := make(map[metadata.TableTitle]*metadata.TableMetadata, len(tables))
+	for _, t := range tables {
+		exists[metadata.TableTitle{Database: t.Database, Table: t.Table}] = t
+	}
+	for _, t := range tables {
+		innerTable, isView := viewInnerTable(t)
+		if inner, found := exists[innerTable]; isView && found && !strings.HasPrefix(databaseEngines[t.Database], "Replicated") {
+			innerTables[innerTable] = inner
+		}
+	}
+	return innerTables
+}
+
+var viewUUIDRE = regexp.MustCompile(`^((?:ATTACH|CREATE) MATERIALIZED VIEW .+? UUID '[^']+')`)
+
+// addToInnerUUID - CREATE of a view without `TO INNER UUID` gives its inner table a random UUID and binds the view to it,
+// the inner table from the backup keeps its UUID, so bind the view to it, refreshable views without APPEND find the inner table by name
+func addToInnerUUID(viewQuery, innerQuery string) string {
+	if strings.Contains(viewQuery, " TO INNER UUID ") || strings.Contains(viewQuery, " REFRESH ") {
+		return viewQuery
+	}
+	innerUUID := uuidRE.FindStringSubmatch(innerQuery)
+	if len(innerUUID) == 0 {
+		return viewQuery
+	}
+	return viewUUIDRE.ReplaceAllString(viewQuery, "$1 TO INNER UUID '"+innerUUID[1]+"'")
+}
+
+// replaceViewInnerTable - CREATE of the view made an empty inner table, a replica in ZooKeeper would change the path of the restored one,
+// so drop it and restore the inner table from the backup right away, the view has no target in between,
+// on failure the view is dropped too, the retry creates both again instead of leaving the view without the inner table
+func (b *Backuper) replaceViewInnerTable(ctx context.Context, view, inner *metadata.TableMetadata, databaseEngine string, version int, schemaAsAttach bool) error {
+	onCluster := b.cfg.General.RestoreSchemaOnCluster
+	err := b.ch.DropOrDetachTable(clickhouse.Table{Database: inner.Database, Name: inner.Table}, "", onCluster, true, version, b.DefaultDataPath, false, databaseEngine)
+	if err == nil {
+		// https://github.com/Altinity/clickhouse-backup/issues/849
+		if err = b.checkReplicaAlreadyExistsAndChangeReplicationPath(ctx, inner, version); err == nil {
+			// https://github.com/Altinity/clickhouse-backup/issues/466
+			b.replaceUUIDMacroValue(inner)
+			err = b.ch.CreateTable(clickhouse.Table{Database: inner.Database, Name: inner.Table}, inner.Query, false, false, onCluster, version, b.DefaultDataPath, schemaAsAttach, databaseEngine)
+		}
+	}
+	if err != nil {
+		if dropErr := b.ch.DropOrDetachTable(clickhouse.Table{Database: view.Database, Name: view.Table}, "", onCluster, true, version, b.DefaultDataPath, false, databaseEngine); dropErr != nil {
+			return errors.Wrapf(err, "can't restore inner table `%s`.`%s`, can't drop view `%s`.`%s`: %v", inner.Database, inner.Table, view.Database, view.Table, dropErr)
+		}
+		return errors.Wrapf(err, "can't restore inner table `%s`.`%s`", inner.Database, inner.Table)
+	}
+	return nil
+}
+
 var replicatedParamsRE = regexp.MustCompile(`(Replicated[a-zA-Z]*MergeTree)\('([^']+)'(\s*,\s*)'([^']+)'\)|(Replicated[a-zA-Z]*MergeTree)\(\)`)
 var replicatedUuidRE = regexp.MustCompile(` UUID '([^']+)'`)
+var toInnerUUIDRE = regexp.MustCompile(` TO INNER UUID '([^']+)'`)
 
 func (b *Backuper) checkReplicaAlreadyExistsAndChangeReplicationPath(ctx context.Context, schema *metadata.TableMetadata, version int) error {
 	if matches := replicatedParamsRE.FindAllStringSubmatch(schema.Query, -1); len(matches) > 0 {
@@ -2288,7 +2326,12 @@ func (b *Backuper) checkReplicaAlreadyExistsAndChangeReplicationPath(ctx context
 		if resolvedReplicaName, err = b.ch.ApplyMacros(ctx, replicaName); err != nil {
 			log.Fatal().Stack().Msgf("can't ApplyMacros to %s error: %v", replicaPath, err)
 		}
-		if matches = replicatedUuidRE.FindAllStringSubmatch(schema.Query, 1); len(matches) > 0 {
+		// CREATE registers the inner table of a view under TO INNER UUID, not under the view UUID
+		uuidRE := replicatedUuidRE
+		if strings.HasPrefix(schema.Query, "CREATE MATERIALIZED VIEW") && strings.Contains(schema.Query, " TO INNER UUID ") {
+			uuidRE = toInnerUUIDRE
+		}
+		if matches = uuidRE.FindAllStringSubmatch(schema.Query, 1); len(matches) > 0 {
 			resolvedReplicaPath = strings.Replace(resolvedReplicaPath, "{uuid}", matches[0][1], -1)
 		}
 		if version < 19017000 {
@@ -3908,7 +3951,7 @@ func (b *Backuper) restoreEmbedded(ctx context.Context, backupName string, schem
 	if dataOnly {
 		settings = append(settings, "allow_non_empty_tables=1")
 	}
-	embeddedBackupLocation, err := b.getEmbeddedBackupLocation(ctx, backupName)
+	embeddedBackupLocation, err := b.getEmbeddedBackupLocation(ctx, backupName, version)
 	if err != nil {
 		return errors.Wrap(err, "getEmbeddedBackupLocation")
 	}

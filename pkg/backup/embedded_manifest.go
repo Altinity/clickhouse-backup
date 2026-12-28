@@ -214,14 +214,6 @@ func (b *Backuper) streamEmbeddedManifest(ctx context.Context, manifestPath stri
 	return nil
 }
 
-// processEmbeddedManifest replaces <size> and <checksum> of changed files, calls onFile for every file which data
-// isn't in the base backup
-func processEmbeddedManifest(in io.Reader, out io.Writer, changed map[string]embeddedManifestFile, onFile func(dataFile string, f embeddedManifestFile)) error {
-	return processEmbeddedManifestTokens(in, out, func(tokens []xml.Token) error {
-		return processEmbeddedManifestFile(tokens, changed, onFile)
-	})
-}
-
 // processEmbeddedManifestTokens copies XML tokens from in to out, every <file> element is buffered until </file>
 // because <data_file> goes after <size> and <checksum>
 func processEmbeddedManifestTokens(in io.Reader, out io.Writer, processFile func(tokens []xml.Token) error) error {

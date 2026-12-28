@@ -2,7 +2,6 @@ package acvpwrapper
 
 import (
 	"bufio"
-	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/elliptic"
@@ -1213,23 +1212,4 @@ func newSHA3384() hash.Hash {
 
 func newSHA3512() hash.Hash {
 	return sha3.New512()
-}
-
-func encodeRequest(name string, args ...[]byte) []byte {
-	// test helper
-	total := 4 + 4*(1+len(args)) + len(name)
-	for _, arg := range args {
-		total += len(arg)
-	}
-	buf := bytes.NewBuffer(make([]byte, 0, total))
-	_ = binary.Write(buf, binary.LittleEndian, uint32(1+len(args)))
-	_ = binary.Write(buf, binary.LittleEndian, uint32(len(name)))
-	for _, arg := range args {
-		_ = binary.Write(buf, binary.LittleEndian, uint32(len(arg)))
-	}
-	buf.WriteString(name)
-	for _, arg := range args {
-		buf.Write(arg)
-	}
-	return buf.Bytes()
 }

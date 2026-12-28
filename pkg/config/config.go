@@ -660,6 +660,12 @@ func LoadConfig(configLocation string) (*Config, error) {
 			return nil, errors.Wrap(err, "LoadConfig envconfig.Process cfgWithoutDefault")
 		}
 	}
+
+	// issue #1145: replace kubernetes/[namespace/]secret/key references with secret data, so rotated
+	// credentials are picked up on every config reload; env-provided refs resolve too
+	if err := applyKubernetesSecretRefs(cfg); err != nil {
+		return nil, errors.Wrap(err, "LoadConfig")
+	}
 	if (cfg.General.RemoteStorage == "gcs" || cfg.General.RemoteStorage == "azblob" || cfg.General.RemoteStorage == "cos") && cfgWithoutDefault.General.UploadConcurrency == 0 {
 		cfg.General.UploadConcurrency = uint8(runtime.NumCPU() / 2)
 	}

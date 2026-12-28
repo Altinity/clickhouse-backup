@@ -303,5 +303,5 @@ func (b *Backuper) createAndUploadStreaming(ctx context.Context, backupName, dif
 	log.Info().Str("version", backupVersion).Str("operation", "createBackupLocal").Str("duration", utils.HumanizeDuration(time.Since(startBackup))).Msg("done")
 
 	// deleteSource=true removes the local backup via RemoveBackupLocal, which skips object disk cleanup because the remote backup exists
-	return b.uploadEpilogue(ctx, backupName, true, tablesForUpload, prologue.backupMetadata, prologue.disks, compressedDataSize, uploadedMetadataSize, p.doBackupData, p.schemaOnly, p.rbacOnly, p.configsOnly, p.namedCollectionsOnly, backupVersion, startBackup)
+	return b.uploadEpilogue(ctx, backupName, true, tablesForUpload, prologue.backupMetadata, prologue.disks, compressedDataSize, uploadedMetadataSize, p.doBackupData, p.schemaOnly, p.rbacOnly, p.configsOnly, p.namedCollectionsOnly, backupVersion, startBackup, prologue.cachedUploadDate)
 }

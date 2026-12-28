@@ -456,21 +456,85 @@ func diskAliases(diskName string, names []string) []string {
 	return aliases
 }
 
+// diskFieldsRow reports which columns system.disks and system.storage_policies have on
+// the connected ClickHouse server: one row of the system.columns probe query. Every
+// field counts the matching columns, 0 means the column is absent.
+type diskFieldsRow struct {
+	DiskTypePresent          uint64 `ch:"is_disk_type_present"`
+	ObjectStorageTypePresent uint64 `ch:"is_object_storage_type_present"`
+	MetadataTypePresent      uint64 `ch:"is_metadata_type_present"`
+	FreeSpacePresent         uint64 `ch:"is_free_space_present"`
+	StoragePolicyPresent     uint64 `ch:"is_storage_policy_present"`
+	CachePathPresent         uint64 `ch:"is_cache_path_present"`
+	IsEncryptedPresent       uint64 `ch:"is_encrypted_present"`
+}
+
+// diskSQLExpressions are the SQL fragments of the system.disks query.
+type diskSQLExpressions struct {
+	name, aliases, diskType, metadataType, freeSpace, totalSpace, storagePolicies, isEncrypted, groupBy, joinStoragePolicies string
+}
+
+// diskSQLExpressionsFor picks the SQL fragments of the system.disks query depending on
+// the columns the server reports; a missing column falls back to a constant expression.
+func diskSQLExpressionsFor(f diskFieldsRow) diskSQLExpressions {
+	// disk name SQL: prefer the underlying (non-cache) disk name when cache disks are present.
+	// Cache disks share the same metadata_path as the disk they wrap, so GROUP BY d.path collapses
+	// them into one row. The underlying name is the one stored in the backup metadata and in the
+	// remote paths, it must not depend on the server version. system.parts and
+	// system.storage_policies report the pair under the underlying name (25.8) or under the cache
+	// name (26.8), so the names of the cache wrappers are kept in Disk.Aliases. The cache_path
+	// column (non-empty for cache disks) detects cache wrappers, since both cache and underlying
+	// disks may report type='ObjectStorage' in modern ClickHouse versions.
+	e := diskSQLExpressions{
+		name:            "any(d.name)",
+		aliases:         "groupUniqArray(d.name)",
+		diskType:        "'local'",
+		metadataType:    "''",
+		freeSpace:       "toUInt64(0)",
+		totalSpace:      "toUInt64(0)",
+		storagePolicies: "['default']",
+		isEncrypted:     "toUInt8(0)",
+		// a plain/plain_rewritable disk reports a bucket key prefix instead of a local path and the prefix is
+		// empty for a disk in the bucket root, d.path is not an identity for such disks, group them by name
+		// to avoid collapsing several different plain disks into one row
+		groupBy: "d.path, if(d.path='', d.name, '')",
+	}
+	if f.DiskTypePresent > 0 {
+		e.diskType = "any(d.type)"
+	}
+	if f.CachePathPresent > 0 {
+		e.name = "argMin(d.name, d.cache_path != '')"
+		e.aliases = "groupUniqArrayIf(d.name, d.cache_path != '')"
+	}
+	if f.ObjectStorageTypePresent > 0 {
+		e.diskType = "any(lower(if(d.type='ObjectStorage',d.object_storage_type,d.type)))"
+	}
+	// system.disks.metadata_type contains enum names such as Local, Plain, PlainRewritable
+	if f.MetadataTypePresent > 0 {
+		e.metadataType = "any(lower(d.metadata_type))"
+	}
+	// 22.9+ reports the underlying disk type for encrypted disks, older versions report type='encrypted'
+	if f.IsEncryptedPresent > 0 {
+		e.isEncrypted = "max(d.is_encrypted)"
+	}
+	if f.FreeSpacePresent > 0 {
+		e.freeSpace = "min(d.free_space)"
+		e.totalSpace = "min(d.total_space)"
+	}
+	if f.StoragePolicyPresent > 0 {
+		e.storagePolicies = "groupUniqArray(s.policy_name)"
+		// LEFT JOIN to allow disks which not have policy, https://github.com/Altinity/clickhouse-backup/issues/845
+		e.joinStoragePolicies = " LEFT JOIN (SELECT policy_name, arrayJoin(disks) AS disk FROM system.storage_policies) AS s ON s.disk = d.name"
+	}
+	return e
+}
+
 func (ch *ClickHouse) getDisksFromSystemDisks(ctx context.Context) ([]Disk, error) {
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	default:
-		type DiskFields struct {
-			DiskTypePresent          uint64 `ch:"is_disk_type_present"`
-			ObjectStorageTypePresent uint64 `ch:"is_object_storage_type_present"`
-			MetadataTypePresent      uint64 `ch:"is_metadata_type_present"`
-			FreeSpacePresent         uint64 `ch:"is_free_space_present"`
-			StoragePolicyPresent     uint64 `ch:"is_storage_policy_present"`
-			CachePathPresent         uint64 `ch:"is_cache_path_present"`
-			IsEncryptedPresent       uint64 `ch:"is_encrypted_present"`
-		}
-		diskFields := make([]DiskFields, 0)
+		diskFields := make([]diskFieldsRow, 0)
 		if err := ch.SelectContext(ctx, &diskFields,
 			"SELECT countIf(name='type') AS is_disk_type_present, "+
 				"countIf(name='object_storage_type') AS is_object_storage_type_present, "+
@@ -483,64 +547,16 @@ func (ch *ClickHouse) getDisksFromSystemDisks(ctx context.Context) ([]Disk, erro
 		); err != nil {
 			return nil, errors.Wrap(err, "getDisksFromSystemDisks: query disk fields")
 		}
-		diskTypeSQL := "'local'"
-		// diskNameSQL: prefer the underlying (non-cache) disk name when cache
-		// disks are present. Cache disks share the same metadata_path as the
-		// disk they wrap, so GROUP BY d.path collapses them into one row.
-		// The underlying name is the one stored in the backup metadata and in
-		// the remote paths, it must not depend on the server version.
-		// system.parts and system.storage_policies report the pair under the
-		// underlying name (25.8) or under the cache name (26.8), so the names
-		// of the cache wrappers are kept in Disk.Aliases, see diskAliasesSQL.
-		// We use the cache_path column (non-empty for cache disks) to detect
-		// cache wrappers, since both cache and underlying disks may report
-		// type='ObjectStorage' in modern ClickHouse versions.
-		diskNameSQL := "any(d.name)"
-		diskAliasesSQL := "groupUniqArray(d.name)"
-		if len(diskFields) > 0 && diskFields[0].DiskTypePresent > 0 {
-			diskTypeSQL = "any(d.type)"
+		var fields diskFieldsRow
+		if len(diskFields) > 0 {
+			fields = diskFields[0]
 		}
-		if len(diskFields) > 0 && diskFields[0].CachePathPresent > 0 {
-			diskNameSQL = "argMin(d.name, d.cache_path != '')"
-			diskAliasesSQL = "groupUniqArrayIf(d.name, d.cache_path != '')"
-		}
-		if len(diskFields) > 0 && diskFields[0].ObjectStorageTypePresent > 0 {
-			diskTypeSQL = "any(lower(if(d.type='ObjectStorage',d.object_storage_type,d.type)))"
-		}
-		// system.disks.metadata_type contains enum names such as `Local`, `Plain`, `PlainRewritable`
-		diskMetadataTypeSQL := "''"
-		if len(diskFields) > 0 && diskFields[0].MetadataTypePresent > 0 {
-			diskMetadataTypeSQL = "any(lower(d.metadata_type))"
-		}
-		// 22.9+ reports the underlying disk type for encrypted disks, older versions report type='encrypted'
-		diskIsEncryptedSQL := "toUInt8(0)"
-		if len(diskFields) > 0 && diskFields[0].IsEncryptedPresent > 0 {
-			diskIsEncryptedSQL = "max(d.is_encrypted)"
-		}
-		// a plain/plain_rewritable disk reports a bucket key prefix instead of a local path and the prefix is
-		// empty for a disk in the bucket root, `d.path` is not an identity for such disks, group them by name
-		// to avoid collapsing several different plain disks into one row
-		groupBySQL := "d.path, if(d.path='', d.name, '')"
-
-		diskFreeSpaceSQL := "toUInt64(0)"
-		diskTotalSpaceSQL := "toUInt64(0)"
-		if len(diskFields) > 0 && diskFields[0].FreeSpacePresent > 0 {
-			diskFreeSpaceSQL = "min(d.free_space)"
-			diskTotalSpaceSQL = "min(d.total_space)"
-		}
-		storagePoliciesSQL := "['default']"
-		joinStoragePoliciesSQL := ""
-		if len(diskFields) > 0 && diskFields[0].StoragePolicyPresent > 0 {
-			storagePoliciesSQL = "groupUniqArray(s.policy_name)"
-			// LEFT JOIN to allow disks which not have policy, https://github.com/Altinity/clickhouse-backup/issues/845
-			joinStoragePoliciesSQL = " LEFT JOIN "
-			joinStoragePoliciesSQL += "(SELECT policy_name, arrayJoin(disks) AS disk FROM system.storage_policies) AS s ON s.disk = d.name"
-		}
+		sql := diskSQLExpressionsFor(fields)
 		var result []Disk
 		query := fmt.Sprintf(
 			"SELECT d.path AS path, %s AS name, %s AS aliases, %s AS type, %s AS metadata_type, %s AS free_space, %s AS total_space, %s AS storage_policies, %s AS is_encrypted "+
 				"FROM system.disks AS d %s GROUP BY %s",
-			diskNameSQL, diskAliasesSQL, diskTypeSQL, diskMetadataTypeSQL, diskFreeSpaceSQL, diskTotalSpaceSQL, storagePoliciesSQL, diskIsEncryptedSQL, joinStoragePoliciesSQL, groupBySQL,
+			sql.name, sql.aliases, sql.diskType, sql.metadataType, sql.freeSpace, sql.totalSpace, sql.storagePolicies, sql.isEncrypted, sql.joinStoragePolicies, sql.groupBy,
 		)
 		if err := ch.SelectContext(ctx, &result, query); err != nil {
 			return nil, errors.Wrap(err, "getDisksFromSystemDisks: select disks")
@@ -1442,6 +1458,9 @@ var attachViewRe = regexp.MustCompile(`(?im)^(ATTACH[\s\w]+VIEW[^(]+)(\s+AS\s+.+
 var viewStorageRe = regexp.MustCompile(`(?im)^((?:ATTACH|CREATE)[\s\w]+VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?\S+(?:\s+UUID\s+'[^']+')?)(\s+ENGINE\s*=?\s*.+)`)
 var viewColumnsRe = regexp.MustCompile(`(?im)^((?:ATTACH|CREATE)[\s\w]+VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?\S+(?:\s+UUID\s+'[^']+')?)\s*(\(.+\s+(?:AS|TO)\s+.+)`)
 var createObjRe = regexp.MustCompile(`(?is)^(CREATE [^(]+)(\(.+)`)
+
+// a table without column list, 26.12+ shows ENGINE=Alias tables so, ON CLUSTER shall not go into the engine arguments
+var createTableNoColumnsRe = regexp.MustCompile(`(?is)^(CREATE\s+TABLE\s+[^(]+?)(\s+ENGINE\s*=.+)`)
 var onClusterRe = regexp.MustCompile(`(?im)\s+ON\s+CLUSTER\s+`)
 var distributedRE = regexp.MustCompile(`(Distributed)\(([^,]+),([^)]+)\)`)
 var macroRE = regexp.MustCompile(`(?i){[a-z0-9-_]+}`)
@@ -1540,8 +1559,9 @@ func (ch *ClickHouse) CreateTable(table Table, query string, dropTable, ignoreDe
 		}))
 	}
 	// full-definition ATTACH MATERIALIZED VIEW validates SELECT like CREATE since ClickHouse#133025 (26.3.72.8+),
+	// CREATE, used for views with an inner table since 26.12, validates it too,
 	// source tables may be not restored (--tables filter), setting available since 24.9
-	if version >= 24009000 && strings.HasPrefix(query, "ATTACH MATERIALIZED VIEW") {
+	if version >= 24009000 && (strings.HasPrefix(query, "ATTACH MATERIALIZED VIEW") || strings.HasPrefix(query, "CREATE MATERIALIZED VIEW")) {
 		ctx = clickhouse.Context(ctx, clickhouse.WithSettings(clickhouse.Settings{
 			"allow_materialized_view_with_bad_select": 1,
 		}))
@@ -1600,7 +1620,7 @@ func (ch *ClickHouse) CreateTableAsAttach(query string) error {
 
 func (ch *ClickHouse) enrichQueryWithOnCluster(query string, onCluster string, version int, databaseEngine string) string {
 	if version > 19000000 && !strings.HasPrefix(databaseEngine, "Replicated") && onCluster != "" && !onClusterRe.MatchString(query) {
-		tryMatchReList := []*regexp.Regexp{plainViewSecurityRe, attachViewRefreshRe, attachViewToClauseRe, viewStorageRe, attachViewAsWithRe, attachViewRe, createViewRefreshRe, createViewToClauseRe, createViewAsWithRe, createViewRe, viewColumnsRe, createObjRe}
+		tryMatchReList := []*regexp.Regexp{plainViewSecurityRe, attachViewRefreshRe, attachViewToClauseRe, viewStorageRe, attachViewAsWithRe, attachViewRe, createViewRefreshRe, createViewToClauseRe, createViewAsWithRe, createViewRe, viewColumnsRe, createTableNoColumnsRe, createObjRe}
 		for _, tryMatchRe := range tryMatchReList {
 			if tryMatchRe.MatchString(query) {
 				query = tryMatchRe.ReplaceAllString(query, "$1 ON CLUSTER '"+onCluster+"' $2")

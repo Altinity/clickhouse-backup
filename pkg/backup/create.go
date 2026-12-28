@@ -896,7 +896,7 @@ func (b *Backuper) generateEmbeddedBackupSQL(ctx context.Context, backupName str
 		}
 	}
 	backupSettings := b.getEmbeddedBackupSettings(version)
-	embeddedBackupLocation, err := b.getEmbeddedBackupLocation(ctx, backupName)
+	embeddedBackupLocation, err := b.getEmbeddedBackupLocation(ctx, backupName, version)
 	if err != nil {
 		return "", nil, errors.Wrap(err, "b.getEmbeddedBackupLocation")
 	}
@@ -910,7 +910,7 @@ func (b *Backuper) generateEmbeddedBackupSQL(ctx context.Context, backupName str
 	}
 	// incremental native backup https://github.com/Altinity/clickhouse-backup/issues/735
 	if baseBackup != "" {
-		baseBackup, err = b.getEmbeddedBackupLocation(ctx, baseBackup)
+		baseBackup, err = b.getEmbeddedBackupLocation(ctx, baseBackup, version)
 		if err != nil {
 			return "", nil, errors.Wrap(err, "b.getEmbeddedBackupLocation baseBackup")
 		}
