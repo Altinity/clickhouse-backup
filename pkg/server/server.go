@@ -3138,83 +3138,18 @@ func (api *APIServer) ResumeOperationsAfterRestart() error {
 				case "create_upload_streaming":
 					metricsCommand = "create_remote"
 					args = []string{"create_remote", "--streaming"}
-					if diffFrom := resumableStringParam(params, "diffFrom"); diffFrom != "" {
-						args = append(args, fmt.Sprintf("--diff-from=%s", diffFrom))
-					}
-					if diffFromRemote := resumableStringParam(params, "diffFromRemote"); diffFromRemote != "" {
-						args = append(args, fmt.Sprintf("--diff-from-remote=%s", diffFromRemote))
-					}
-					if tablePattern := resumableStringParam(params, "tablePattern"); tablePattern != "" {
-						args = append(args, fmt.Sprintf("--tables=%s", tablePattern))
-					}
-					if resumableBoolParam(params, "schemaOnly") {
-						args = append(args, "--schema=1")
-					}
-					if partitions := resumableStringSliceParam(params, "partitions"); len(partitions) > 0 {
-						for _, v := range partitions {
-							args = append(args, fmt.Sprintf("--partitions=%s", v))
-						}
-					}
+					args = resumableCreateArgs(params, args)
 				case "download_restore_streaming":
 					// the state stores only the download side params, see downloadTablesMetadata
 					metricsCommand = "restore_remote"
 					args = []string{"restore_remote", "--streaming"}
 					args = append(args, resumableRestoreMappingArgs(params)...)
-					if tablePattern := resumableStringParam(params, "tablePattern"); tablePattern != "" {
-						args = append(args, fmt.Sprintf("--tables=%s", tablePattern))
-					}
-					if resumableBoolParam(params, "schemaOnly") {
-						args = append(args, "--schema=1")
-					}
-					if partitions := resumableStringSliceParam(params, "partitions"); len(partitions) > 0 {
-						for _, v := range partitions {
-							args = append(args, fmt.Sprintf("--partitions=%s", v))
-						}
-					}
+					args = resumableTablesSchemaPartitionsArgs(params, args)
 				case "create":
-					if diffFromRemote := resumableStringParam(params, "diffFromRemote"); diffFromRemote != "" {
-						args = append(args, fmt.Sprintf("--diff-from-remote=%s", diffFromRemote))
-					}
-
-					if tablePattern := resumableStringParam(params, "tablePattern"); tablePattern != "" {
-						args = append(args, fmt.Sprintf("--tables=%s", tablePattern))
-					}
-
-					if resumableBoolParam(params, "schemaOnly") {
-						args = append(args, "--schema=1")
-					}
-
-					if partitions := resumableStringSliceParam(params, "partitions"); len(partitions) > 0 {
-						partitionsStr := make([]string, len(partitions))
-						for j, v := range partitions {
-							partitionsStr[j] = fmt.Sprintf("--partitions=%s", v)
-						}
-						args = append(args, partitionsStr...)
-					}
+					args = resumableCreateArgs(params, args)
 				case "download":
 				case "upload":
-					if diffFrom := resumableStringParam(params, "diffFrom"); diffFrom != "" {
-						args = append(args, fmt.Sprintf("--diff-from=%s", diffFrom))
-					}
-					if diffFromRemote := resumableStringParam(params, "diffFromRemote"); diffFromRemote != "" {
-						args = append(args, fmt.Sprintf("--diff-from-remote=%s", diffFromRemote))
-					}
-
-					if tablePattern := resumableStringParam(params, "tablePattern"); tablePattern != "" {
-						args = append(args, fmt.Sprintf("--tables=%s", tablePattern))
-					}
-
-					if resumableBoolParam(params, "schemaOnly") {
-						args = append(args, "--schema=1")
-					}
-
-					if partitions := resumableStringSliceParam(params, "partitions"); len(partitions) > 0 {
-						partitionsStr := make([]string, len(partitions))
-						for j, v := range partitions {
-							partitionsStr[j] = fmt.Sprintf("--partitions=%s", v)
-						}
-						args = append(args, partitionsStr...)
-					}
+					args = resumableCreateArgs(params, args)
 				case "restore":
 					args = append(args, resumableRestoreMappingArgs(params)...)
 					if tablePattern := resumableStringParam(params, "tablePattern"); tablePattern != "" {
@@ -3266,6 +3201,34 @@ func (api *APIServer) ResumeOperationsAfterRestart() error {
 	}
 
 	return nil
+}
+
+// resumableCreateArgs appends the optional flags shared by the create, create_remote and upload
+// resume cases: diff bases, table pattern, schema only and partitions
+func resumableCreateArgs(params map[string]interface{}, args []string) []string {
+	if diffFrom := resumableStringParam(params, "diffFrom"); diffFrom != "" {
+		args = append(args, fmt.Sprintf("--diff-from=%s", diffFrom))
+	}
+	if diffFromRemote := resumableStringParam(params, "diffFromRemote"); diffFromRemote != "" {
+		args = append(args, fmt.Sprintf("--diff-from-remote=%s", diffFromRemote))
+	}
+	return resumableTablesSchemaPartitionsArgs(params, args)
+}
+
+// resumableTablesSchemaPartitionsArgs appends the table pattern, schema only and partitions flags
+func resumableTablesSchemaPartitionsArgs(params map[string]interface{}, args []string) []string {
+	if tablePattern := resumableStringParam(params, "tablePattern"); tablePattern != "" {
+		args = append(args, fmt.Sprintf("--tables=%s", tablePattern))
+	}
+	if resumableBoolParam(params, "schemaOnly") {
+		args = append(args, "--schema=1")
+	}
+	if partitions := resumableStringSliceParam(params, "partitions"); len(partitions) > 0 {
+		for _, v := range partitions {
+			args = append(args, fmt.Sprintf("--partitions=%s", v))
+		}
+	}
+	return args
 }
 
 func resumableStringParam(params map[string]interface{}, key string) string {
