@@ -408,8 +408,7 @@ func (b *Backuper) cleanEmbeddedAndObjectDiskLocalIfSameRemoteNotPresent(ctx con
 	}
 	if !skip && (b.isEmbedded && b.cfg.ClickHouse.EmbeddedBackupDisk != "") {
 		if err = b.cleanLocalEmbedded(ctx, backup, disks); err != nil {
-			log.Warn().Msgf("b.cleanLocalEmbedded return error: %v", err)
-			return err
+			return fmt.Errorf("b.cleanLocalEmbedded return error: %w", err)
 		}
 	}
 	return nil
@@ -687,8 +686,7 @@ func (b *Backuper) cleanEmbeddedAndObjectDiskRemoteIfSameLocalNotPresent(ctx con
 	if !skip {
 		if isEmbedded && b.cfg.ClickHouse.EmbeddedBackupDisk != "" {
 			if err = b.cleanRemoteEmbedded(ctx, backup); err != nil {
-				log.Warn().Msgf("b.cleanRemoteEmbedded return error: %v", err)
-				return err
+				return fmt.Errorf("b.cleanRemoteEmbedded return error: %w", err)
 			}
 			return nil
 		}

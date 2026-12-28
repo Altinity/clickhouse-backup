@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
-	"encoding/binary"
 	"fmt"
 	"net/url"
 	"os"
@@ -483,8 +482,9 @@ func hasClickHouseDiskMarker(diskPath string) bool {
 	return false
 }
 
-// getEmbeddedRestoreSettings - different with getEmbeddedBackupSettings, cause https://github.com/ClickHouse/ClickHouse/issues/69053
-func (b *Backuper) getEmbeddedRestoreSettings(version int) []string {
+// embeddedRestoreBackupSharedSettings returns the S3/GCS settings shared by embedded BACKUP and RESTORE
+// for the given server version.
+func (b *Backuper) embeddedRestoreBackupSharedSettings(version int) []string {
 	settings := make([]string, 0)
 	if (b.cfg.General.RemoteStorage == "s3" || b.cfg.General.RemoteStorage == "gcs") && version >= 23007000 {
 		settings = append(settings, "allow_s3_native_copy=1")
@@ -498,6 +498,12 @@ func (b *Backuper) getEmbeddedRestoreSettings(version int) []string {
 			log.Fatal().Stack().Msgf("SET s3_use_adaptive_timeouts=0 error: %v", err)
 		}
 	}
+	return settings
+}
+
+// getEmbeddedRestoreSettings - different with getEmbeddedBackupSettings, cause https://github.com/ClickHouse/ClickHouse/issues/69053
+func (b *Backuper) getEmbeddedRestoreSettings(version int) []string {
+	settings := b.embeddedRestoreBackupSharedSettings(version)
 	// embedded RESTORE moves data inside ClickHouse, so our io.Reader throttle can't apply.
 	// Pass download_max_bytes_per_second as the server-side max_backup_bandwidth query setting via the
 	// RESTORE ... SETTINGS clause (see getEmbeddedBackupSettings for why not `SET`).
@@ -510,19 +516,7 @@ func (b *Backuper) getEmbeddedRestoreSettings(version int) []string {
 }
 
 func (b *Backuper) getEmbeddedBackupSettings(version int) []string {
-	settings := make([]string, 0)
-	if (b.cfg.General.RemoteStorage == "s3" || b.cfg.General.RemoteStorage == "gcs") && version >= 23007000 {
-		settings = append(settings, "allow_s3_native_copy=1")
-		if err := b.ch.Query("SET s3_request_timeout_ms=600000"); err != nil {
-			log.Fatal().Stack().Msgf("SET s3_request_timeout_ms=600000 error: %v", err)
-		}
-
-	}
-	if (b.cfg.General.RemoteStorage == "s3" || b.cfg.General.RemoteStorage == "gcs") && version >= 23011000 {
-		if err := b.ch.Query("SET s3_use_adaptive_timeouts=0"); err != nil {
-			log.Fatal().Stack().Msgf("SET s3_use_adaptive_timeouts=0 error: %v", err)
-		}
-	}
+	settings := b.embeddedRestoreBackupSharedSettings(version)
 	if b.cfg.General.RemoteStorage == "azblob" && version >= 24005000 && b.cfg.ClickHouse.EmbeddedBackupDisk == "" {
 		settings = append(settings, "allow_azure_native_copy=1")
 	}
@@ -1001,15 +995,4 @@ func (b *Backuper) prepareDatabaseEnginesMap(databases []metadata.DatabasesMeta)
 		databaseEngines[database.Name] = engine
 	}
 	return databaseEngines
-}
-
-func (b *Backuper) calculateChecksum(disk *clickhouse.Disk, partName string) (uint64, error) {
-	checksumsFilePath := path.Join(disk.Path, partName, "checksums.txt")
-	content, err := os.ReadFile(checksumsFilePath)
-	if err != nil {
-		return 0, errors.Wrapf(err, "could not read %s", checksumsFilePath)
-	}
-
-	hash := sha256.Sum256(content)
-	return binary.LittleEndian.Uint64(hash[:8]), nil
 }

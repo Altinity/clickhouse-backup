@@ -81,3 +81,11 @@ func TestProcessDependentEmbeddedManifest(t *testing.T) {
 		return err
 	}), "reads only the beginning of its data from the base backup")
 }
+
+// processEmbeddedManifest replaces <size> and <checksum> of changed files, calls onFile for every file which data
+// isn't in the base backup
+func processEmbeddedManifest(in io.Reader, out io.Writer, changed map[string]embeddedManifestFile, onFile func(dataFile string, f embeddedManifestFile)) error {
+	return processEmbeddedManifestTokens(in, out, func(tokens []xml.Token) error {
+		return processEmbeddedManifestFile(tokens, changed, onFile)
+	})
+}

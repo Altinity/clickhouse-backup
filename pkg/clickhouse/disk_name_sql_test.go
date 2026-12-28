@@ -16,30 +16,25 @@ import (
 // picked whatever name the server reports the pair under, see TestDiskAliases.
 func TestDiskNameSQLPreferNonCacheDisk(t *testing.T) {
 	testCases := []struct {
-		Name             string
-		CachePathPresent uint64
-		ExpectedSQL      string
+		Name        string
+		Fields      diskFieldsRow
+		ExpectedSQL string
 	}{
 		{
-			Name:             "No cache_path column - fallback to any(d.name)",
-			CachePathPresent: 0,
-			ExpectedSQL:      "any(d.name)",
+			Name:        "No cache_path column - fallback to any(d.name)",
+			Fields:      diskFieldsRow{},
+			ExpectedSQL: "any(d.name)",
 		},
 		{
-			Name:             "cache_path column present - use argMin to prefer non-cache disk",
-			CachePathPresent: 1,
-			ExpectedSQL:      "argMin(d.name, d.cache_path != '')",
+			Name:        "cache_path column present - use argMin to prefer non-cache disk",
+			Fields:      diskFieldsRow{CachePathPresent: 1},
+			ExpectedSQL: "argMin(d.name, d.cache_path != '')",
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.Name, func(t *testing.T) {
-			// Mirrors the logic in getDisksFromSystemDisks
-			diskNameSQL := "any(d.name)"
-			if tc.CachePathPresent > 0 {
-				diskNameSQL = "argMin(d.name, d.cache_path != '')"
-			}
-			assert.Equal(t, tc.ExpectedSQL, diskNameSQL)
+			assert.Equal(t, tc.ExpectedSQL, diskSQLExpressionsFor(tc.Fields).name)
 		})
 	}
 }

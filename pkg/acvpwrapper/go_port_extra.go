@@ -9,8 +9,6 @@ import (
 	"crypto/elliptic"
 	"crypto/hkdf"
 	"crypto/hmac"
-	"crypto/mlkem"
-	"crypto/mlkem/mlkemtest"
 	cryptoRand "crypto/rand"
 	"crypto/rsa"
 	"crypto/sha512"
@@ -24,25 +22,6 @@ import (
 	"strings"
 	"sync"
 )
-
-func cmdMLDSA44KeyGen() command { return cmdUnsupportedMLDSA(1) }
-func cmdMLDSA65KeyGen() command { return cmdUnsupportedMLDSA(1) }
-func cmdMLDSA87KeyGen() command { return cmdUnsupportedMLDSA(1) }
-func cmdMLDSA44SigGen() command { return cmdUnsupportedMLDSA(5) }
-func cmdMLDSA65SigGen() command { return cmdUnsupportedMLDSA(5) }
-func cmdMLDSA87SigGen() command { return cmdUnsupportedMLDSA(5) }
-func cmdMLDSA44SigVer() command { return cmdUnsupportedMLDSA(5) }
-func cmdMLDSA65SigVer() command { return cmdUnsupportedMLDSA(5) }
-func cmdMLDSA87SigVer() command { return cmdUnsupportedMLDSA(5) }
-
-func cmdUnsupportedMLDSA(requiredArgs int) command {
-	return command{
-		requiredArgs: requiredArgs,
-		handler: func(args [][]byte) ([][]byte, error) {
-			return nil, errors.New("ML-DSA is not implemented with public Go crypto APIs in this build")
-		},
-	}
-}
 
 func cmdEDDSAKeyGen() command {
 	return command{
@@ -928,108 +907,6 @@ func cmdCTRDRBGReseedAFT() command {
 				return nil, err
 			}
 			return [][]byte{out}, nil
-		},
-	}
-}
-
-func cmdMLKEM768KeyGen() command {
-	return command{
-		requiredArgs: 1, // seed (d||z)
-		handler: func(args [][]byte) ([][]byte, error) {
-			dk, err := mlkem.NewDecapsulationKey768(args[0])
-			if err != nil {
-				return nil, err
-			}
-			return [][]byte{dk.EncapsulationKey().Bytes(), dk.Bytes()}, nil
-		},
-	}
-}
-
-func cmdMLKEM768Encap() command {
-	return command{
-		requiredArgs: 2, // encapsulation key, entropy
-		handler: func(args [][]byte) ([][]byte, error) {
-			ek, err := mlkem.NewEncapsulationKey768(args[0])
-			if err != nil {
-				return nil, err
-			}
-			ss, ct, err := mlkemtest.Encapsulate768(ek, args[1])
-			if err != nil {
-				return nil, err
-			}
-			return [][]byte{ct, ss}, nil
-		},
-	}
-}
-
-func cmdMLKEM768Decap() command {
-	return command{
-		requiredArgs: 2, // decapsulation key seed, ciphertext
-		handler: func(args [][]byte) ([][]byte, error) {
-			seed := args[0]
-			if len(seed) != mlkem.SeedSize && len(seed) > mlkem.SeedSize {
-				seed = seed[:mlkem.SeedSize]
-			}
-			dk, err := mlkem.NewDecapsulationKey768(seed)
-			if err != nil {
-				return nil, err
-			}
-			ss, err := dk.Decapsulate(args[1])
-			if err != nil {
-				return nil, err
-			}
-			return [][]byte{ss}, nil
-		},
-	}
-}
-
-func cmdMLKEM1024KeyGen() command {
-	return command{
-		requiredArgs: 1, // seed (d||z)
-		handler: func(args [][]byte) ([][]byte, error) {
-			dk, err := mlkem.NewDecapsulationKey1024(args[0])
-			if err != nil {
-				return nil, err
-			}
-			return [][]byte{dk.EncapsulationKey().Bytes(), dk.Bytes()}, nil
-		},
-	}
-}
-
-func cmdMLKEM1024Encap() command {
-	return command{
-		requiredArgs: 2, // encapsulation key, entropy
-		handler: func(args [][]byte) ([][]byte, error) {
-			ek, err := mlkem.NewEncapsulationKey1024(args[0])
-			if err != nil {
-				return nil, err
-			}
-			ss, ct, err := mlkemtest.Encapsulate1024(ek, args[1])
-			if err != nil {
-				return nil, err
-			}
-			return [][]byte{ct, ss}, nil
-		},
-	}
-}
-
-func cmdMLKEM1024Decap() command {
-	return command{
-		requiredArgs: 2, // decapsulation key seed, ciphertext
-		handler: func(args [][]byte) ([][]byte, error) {
-			seed := args[0]
-			if len(seed) != mlkem.SeedSize && len(seed) > mlkem.SeedSize {
-				seed = seed[:mlkem.SeedSize]
-			}
-			dk, err := mlkem.NewDecapsulationKey1024(seed)
-			if err != nil {
-				return nil, err
-			}
-			ss, err := dk.Decapsulate(args[1])
-			if err != nil {
-				return nil, err
-			}
-			return [][]byte{ss}, nil
 		},
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"maps"
 	"math/rand"
 	"net/url"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -188,11 +190,7 @@ func (b *Backuper) objectDiskRestoreReason(disks []clickhouse.Disk, backupMetada
 		}
 	}
 	// map iteration order is random, keep the reported disks stable for the same backup
-	backupDiskNames := make([]string, 0, len(backupMetadata.DiskTypes))
-	for diskName := range backupMetadata.DiskTypes {
-		backupDiskNames = append(backupDiskNames, diskName)
-	}
-	sort.Strings(backupDiskNames)
+	backupDiskNames := slices.Sorted(maps.Keys(backupMetadata.DiskTypes))
 	missingObjectDisks := make([]string, 0, len(backupDiskNames))
 	for _, diskName := range backupDiskNames {
 		diskType := backupMetadata.DiskTypes[diskName]
@@ -1434,31 +1432,9 @@ func (b *Backuper) restoreNamedCollections(backupName string) error {
 				continue
 			}
 
-			re := regexp.MustCompile(`(?i)CREATE\s+NAMED\s+COLLECTION\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(]+)`)
-			matches := re.FindStringSubmatch(sqlQuery)
-			if len(matches) < 2 {
-				return errors.Errorf("could not extract collection name from: %s, %s skipping", jsonlFile, sqlQuery)
+			if err := b.restoreNamedCollectionSQL(ctx, sqlQuery, jsonlFile, " skipping", "Restored SQL named collection from jsonl: %s"); err != nil {
+				return err
 			}
-			collectionName := matches[1]
-
-			// Drop existing collection first
-			dropQuery := fmt.Sprintf("DROP NAMED COLLECTION IF EXISTS %s", collectionName)
-			if b.cfg.General.RestoreSchemaOnCluster != "" {
-				dropQuery += fmt.Sprintf(" ON CLUSTER '%s'", b.cfg.General.RestoreSchemaOnCluster)
-			}
-			if err := b.ch.QueryContext(ctx, dropQuery); err != nil {
-				return errors.Wrapf(err, "failed to drop named collection %s", collectionName)
-			}
-
-			// Create new collection
-			if b.cfg.General.RestoreSchemaOnCluster != "" {
-				sqlQuery = strings.Replace(sqlQuery, " AS ", fmt.Sprintf(" ON CLUSTER '%s' AS ", b.cfg.General.RestoreSchemaOnCluster), 1)
-			}
-			if err := b.ch.QueryContext(ctx, sqlQuery); err != nil {
-				return errors.Wrapf(err, "failed to create named collection %s", collectionName)
-			}
-
-			log.Info().Msgf("Restored SQL named collection from jsonl: %s", collectionName)
 			if readErr == io.EOF {
 				break
 			}
@@ -1493,35 +1469,41 @@ func (b *Backuper) restoreNamedCollections(backupName string) error {
 			continue
 		}
 
-		// Extract collection name from CREATE NAMED COLLECTION statement
-		// Expected format: CREATE NAMED COLLECTION [IF NOT EXISTS] name [ON CLUSTER cluster_name] AS ...
-		re := regexp.MustCompile(`(?i)CREATE\s+NAMED\s+COLLECTION\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(]+)`)
-		matches := re.FindStringSubmatch(sqlQuery)
-		if len(matches) < 2 {
-			return errors.Errorf("could not extract collection name from: %s, %s", sqlFile, sqlQuery)
+		if err := b.restoreNamedCollectionSQL(ctx, sqlQuery, sqlFile, "", "Restored SQL named collection: %s"); err != nil {
+			return err
 		}
-		collectionName := matches[1]
-
-		// Drop existing collection first
-		dropQuery := fmt.Sprintf("DROP NAMED COLLECTION IF EXISTS %s", collectionName)
-		if b.cfg.General.RestoreSchemaOnCluster != "" {
-			dropQuery += fmt.Sprintf(" ON CLUSTER '%s'", b.cfg.General.RestoreSchemaOnCluster)
-		}
-		if err := b.ch.QueryContext(ctx, dropQuery); err != nil {
-			return errors.Wrapf(err, "failed to drop named collection %s", collectionName)
-		}
-
-		// Create new collection
-		if b.cfg.General.RestoreSchemaOnCluster != "" {
-			sqlQuery = strings.Replace(sqlQuery, " AS ", fmt.Sprintf(" ON CLUSTER '%s' AS ", b.cfg.General.RestoreSchemaOnCluster), 1)
-		}
-		if err := b.ch.QueryContext(ctx, sqlQuery); err != nil {
-			return errors.Wrapf(err, "failed to create named collection %s", collectionName)
-		}
-
-		log.Info().Msgf("Restored SQL named collection: %s", collectionName)
 	}
 
+	return nil
+}
+
+// restoreNamedCollectionSQL extracts the collection name from a CREATE NAMED COLLECTION
+// query, drops the existing collection, recreates it and logs the restored name.
+// source names the file the query came from; extractErrSuffix and logMessage keep the
+// wording of the two callers.
+func (b *Backuper) restoreNamedCollectionSQL(ctx context.Context, sqlQuery, source, extractErrSuffix, logMessage string) error {
+	re := regexp.MustCompile(`(?i)CREATE\s+NAMED\s+COLLECTION\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(]+)`)
+	matches := re.FindStringSubmatch(sqlQuery)
+	if len(matches) < 2 {
+		return errors.Errorf("could not extract collection name from: %s, %s"+extractErrSuffix, source, sqlQuery)
+	}
+	collectionName := matches[1]
+	// Drop existing collection first
+	dropQuery := fmt.Sprintf("DROP NAMED COLLECTION IF EXISTS %s", collectionName)
+	if b.cfg.General.RestoreSchemaOnCluster != "" {
+		dropQuery += fmt.Sprintf(" ON CLUSTER '%s'", b.cfg.General.RestoreSchemaOnCluster)
+	}
+	if err := b.ch.QueryContext(ctx, dropQuery); err != nil {
+		return errors.Wrapf(err, "failed to drop named collection %s", collectionName)
+	}
+	// Create new collection
+	if b.cfg.General.RestoreSchemaOnCluster != "" {
+		sqlQuery = strings.Replace(sqlQuery, " AS ", fmt.Sprintf(" ON CLUSTER '%s' AS ", b.cfg.General.RestoreSchemaOnCluster), 1)
+	}
+	if err := b.ch.QueryContext(ctx, sqlQuery); err != nil {
+		return errors.Wrapf(err, "failed to create named collection %s", collectionName)
+	}
+	log.Info().Msgf(logMessage, collectionName)
 	return nil
 }
 
@@ -1644,6 +1626,20 @@ func (b *Backuper) decryptNamedCollectionData(data []byte, keyHex string) ([]byt
 // sipHash128Keyed computes 128-bit SipHash (2-4) for the given data and 128-bit key (k0,k1).
 // It returns (lo, hi) where ClickHouse serializes them as little-endian UInt64 (lo first, hi second).
 func sipHash128Keyed(k0, k1 uint64, data []byte) (uint64, uint64) {
+	v0, v1, v2, v3 := sipHashCore24(k0, k1, data)
+	return v0 ^ v1, v2 ^ v3
+}
+
+// sipHash64 computes 64-bit SipHash(2-4) with the given 128-bit key (k0,k1).
+// ClickHouse's sipHash64() uses k0=k1=0 by default.
+func sipHash64(k0, k1 uint64, data []byte) uint64 {
+	v0, v1, v2, v3 := sipHashCore24(k0, k1, data)
+	return v0 ^ v1 ^ v2 ^ v3
+}
+
+// sipHashCore24 runs the shared SipHash-2-4 pipeline for both output widths and returns
+// the finalized state; the callers only differ in how they fold v0..v3.
+func sipHashCore24(k0, k1 uint64, data []byte) (uint64, uint64, uint64, uint64) {
 	// Initialization as in SipHash spec
 	v0 := uint64(0x736f6d6570736575) ^ k0
 	v1 := uint64(0x646f72616e646f6d) ^ k1
@@ -1699,65 +1695,7 @@ func sipHash128Keyed(k0, k1 uint64, data []byte) (uint64, uint64) {
 	sipRound()
 	sipRound()
 
-	lo := v0 ^ v1
-	hi := v2 ^ v3
-	return lo, hi
-}
-
-// sipHash64 computes 64-bit SipHash(2-4) with the given 128-bit key (k0,k1).
-// ClickHouse's sipHash64() uses k0=k1=0 by default.
-func sipHash64(k0, k1 uint64, data []byte) uint64 {
-	v0 := uint64(0x736f6d6570736575) ^ k0
-	v1 := uint64(0x646f72616e646f6d) ^ k1
-	v2 := uint64(0x6c7967656e657261) ^ k0
-	v3 := uint64(0x7465646279746573) ^ k1
-
-	rotl := func(x uint64, b uint) uint64 { return (x << b) | (x >> (64 - b)) }
-	sipRound := func() {
-		v0 += v1
-		v1 = rotl(v1, 13)
-		v1 ^= v0
-		v0 = rotl(v0, 32)
-
-		v2 += v3
-		v3 = rotl(v3, 16)
-		v3 ^= v2
-
-		v0 += v3
-		v3 = rotl(v3, 21)
-		v3 ^= v0
-
-		v2 += v1
-		v1 = rotl(v1, 17)
-		v1 ^= v2
-		v2 = rotl(v2, 32)
-	}
-
-	n := len(data)
-	i := 0
-	for ; i+8 <= n; i += 8 {
-		m := binary.LittleEndian.Uint64(data[i : i+8])
-		v3 ^= m
-		sipRound()
-		sipRound()
-		v0 ^= m
-	}
-
-	var tail [8]byte
-	copy(tail[:], data[i:])
-	tail[7] = byte(n)
-	m := binary.LittleEndian.Uint64(tail[:])
-	v3 ^= m
-	sipRound()
-	sipRound()
-	v0 ^= m
-
-	v2 ^= 0xff
-	sipRound()
-	sipRound()
-	sipRound()
-	sipRound()
-	return v0 ^ v1 ^ v2 ^ v3
+	return v0, v1, v2, v3
 }
 
 func (b *Backuper) restoreBackupRelatedDir(backupName, backupPrefixDir, destinationDir string, disks []clickhouse.Disk, skipPatterns []string) error {
@@ -1942,22 +1880,34 @@ func (b *Backuper) restoreSchemaEmbedded(ctx context.Context, backupName string,
 
 // createMappedDatabasesForEmbedded - RESTORE ... AS doesn't create mapped target database which is absent in backup,
 // create it like restoreSchemaRegular does, https://github.com/Altinity/clickhouse-backup/issues/1658
+// ensureDatabaseCreated creates the database of schema once, with the engine recorded in the
+// backup when the server supports it, and remembers it in isDatabaseCreated.
+func (b *Backuper) ensureDatabaseCreated(isDatabaseCreated common.EmptyMap, schema *metadata.TableMetadata, databaseEnginesForRestore map[string]string, version int) error {
+	if _, isCreated := isDatabaseCreated[schema.Database]; isCreated {
+		return nil
+	}
+	var createDbErr error
+	if version > 20008000 && databaseEnginesForRestore[schema.Database] != "" {
+		createDbErr = b.ch.CreateDatabaseWithEngine(schema.Database, databaseEnginesForRestore[schema.Database], b.cfg.General.RestoreSchemaOnCluster, version)
+	} else {
+		createDbErr = b.ch.CreateDatabase(schema.Database, b.cfg.General.RestoreSchemaOnCluster)
+	}
+	if createDbErr != nil {
+		return errors.Wrapf(createDbErr, "can't create database '%s'", schema.Database)
+	}
+	isDatabaseCreated[schema.Database] = struct{}{}
+	return nil
+}
+
 func (b *Backuper) createMappedDatabasesForEmbedded(tablesForRestore ListOfTables, databaseEnginesForRestore map[string]string, version int) error {
 	isDatabaseCreated := common.EmptyMap{}
 	for _, schema := range tablesForRestore {
-		if _, isCreated := isDatabaseCreated[schema.Database]; isCreated || schema.OriginalDatabase == "" || schema.OriginalDatabase == schema.Database {
+		if schema.OriginalDatabase == "" || schema.OriginalDatabase == schema.Database {
 			continue
 		}
-		var createDbErr error
-		if version > 20008000 && databaseEnginesForRestore[schema.Database] != "" {
-			createDbErr = b.ch.CreateDatabaseWithEngine(schema.Database, databaseEnginesForRestore[schema.Database], b.cfg.General.RestoreSchemaOnCluster, version)
-		} else {
-			createDbErr = b.ch.CreateDatabase(schema.Database, b.cfg.General.RestoreSchemaOnCluster)
+		if err := b.ensureDatabaseCreated(isDatabaseCreated, schema, databaseEnginesForRestore, version); err != nil {
+			return err
 		}
-		if createDbErr != nil {
-			return errors.Wrapf(createDbErr, "can't create database '%s'", schema.Database)
-		}
-		isDatabaseCreated[schema.Database] = struct{}{}
 	}
 	return nil
 }
@@ -2198,17 +2148,8 @@ func (b *Backuper) restoreSchemaRegular(ctx context.Context, tablesForRestore Li
 			if _, isInnerTable := innerTables[metadata.TableTitle{Database: schema.Database, Table: schema.Table}]; isInnerTable {
 				continue
 			}
-			if _, isCreated := isDatabaseCreated[schema.Database]; !isCreated {
-				var createDbErr error
-				if version > 20008000 && databaseEnginesForRestore[schema.Database] != "" {
-					createDbErr = b.ch.CreateDatabaseWithEngine(schema.Database, databaseEnginesForRestore[schema.Database], b.cfg.General.RestoreSchemaOnCluster, version)
-				} else {
-					createDbErr = b.ch.CreateDatabase(schema.Database, b.cfg.General.RestoreSchemaOnCluster)
-				}
-				if createDbErr != nil {
-					return errors.Wrapf(createDbErr, "can't create database '%s'", schema.Database)
-				}
-				isDatabaseCreated[schema.Database] = struct{}{}
+			if err := b.ensureDatabaseCreated(isDatabaseCreated, schema, databaseEnginesForRestore, version); err != nil {
+				return err
 			}
 			//materialized and window views should restore via ATTACH
 			b.replaceCreateToAttachForView(schema)

@@ -3,7 +3,9 @@ package backup
 import (
 	"context"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -67,11 +69,7 @@ func isNonShardedReplicatedPath(zkPath string, macros shardMacros) (bool, error)
 	if len(clusterMacros) == 0 {
 		return true, nil
 	}
-	hosts := make([]string, 0, len(macros))
-	for host := range macros {
-		hosts = append(hosts, host)
-	}
-	sort.Strings(hosts)
+	hosts := slices.Sorted(maps.Keys(macros))
 	resolvedPaths := map[string]struct{}{}
 	for _, host := range hosts {
 		resolved := zkPath

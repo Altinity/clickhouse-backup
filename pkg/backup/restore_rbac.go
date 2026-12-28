@@ -4,6 +4,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/Altinity/clickhouse-backup/v2/pkg/clickhouse"
@@ -167,10 +168,5 @@ func (b *Backuper) findRBACSQLFilesDuplicatedInKeeperDump(sqlFiles, jsonLFiles [
 }
 
 func isIgnoredRBACSQLFile(sqlFile string, ignoredSQLFiles []string) bool {
-	for _, ignored := range ignoredSQLFiles {
-		if filepath.Base(sqlFile) == ignored {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(ignoredSQLFiles, filepath.Base(sqlFile))
 }
