@@ -51,7 +51,7 @@ func cmdShakeMCT(newShake func() *sha3.SHAKE) command {
 			h := newShake()
 			for i := 0; i < 1000; i++ {
 				msg := make([]byte, 16)
-				copy(msg, md[:minInt(len(md), 16)])
+				copy(msg, md[:min(len(md), 16)])
 
 				h.Reset()
 				h.Write(msg)
@@ -109,7 +109,7 @@ func cmdCShakeMCT(newCShake func(N, S []byte) *sha3.SHAKE) command {
 
 			for i := 0; i < 1000; i++ {
 				innerMsg := make([]byte, 16)
-				copy(innerMsg, msg[:minInt(len(msg), 16)])
+				copy(innerMsg, msg[:min(len(msg), 16)])
 
 				// For MCT, function name is fixed to the empty string.
 				h := newCShake(nil, customization)
@@ -341,11 +341,4 @@ func lookupHashByName(name string) (func() hash.Hash, error) {
 	default:
 		return nil, fmt.Errorf("unknown hash name: %q", name)
 	}
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

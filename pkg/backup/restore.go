@@ -13,6 +13,7 @@ import (
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"maps"
 	"math/rand"
 	"net/url"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -188,11 +190,7 @@ func (b *Backuper) objectDiskRestoreReason(disks []clickhouse.Disk, backupMetada
 		}
 	}
 	// map iteration order is random, keep the reported disks stable for the same backup
-	backupDiskNames := make([]string, 0, len(backupMetadata.DiskTypes))
-	for diskName := range backupMetadata.DiskTypes {
-		backupDiskNames = append(backupDiskNames, diskName)
-	}
-	sort.Strings(backupDiskNames)
+	backupDiskNames := slices.Sorted(maps.Keys(backupMetadata.DiskTypes))
 	missingObjectDisks := make([]string, 0, len(backupDiskNames))
 	for _, diskName := range backupDiskNames {
 		diskType := backupMetadata.DiskTypes[diskName]

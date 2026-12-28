@@ -658,7 +658,7 @@ func (s *S3) deleteKey(ctx context.Context, key string) error {
 		for _, id := range identifiers {
 			params.VersionId = id.VersionId
 			if _, err := s.client.DeleteObject(ctx, params); err != nil {
-				return errors.Wrapf(err, "deleteKey, deleting object bucket: %s key: %s version: %v", s.Config.Bucket, key, params.VersionId)
+				return errors.Wrapf(err, "deleteKey, deleting object bucket: %s key: %s version: %v", s.Config.Bucket, key, aws.ToString(params.VersionId))
 			}
 		}
 		// Either we drained all versions+markers, or there was nothing to delete.
@@ -666,7 +666,7 @@ func (s *S3) deleteKey(ctx context.Context, key string) error {
 		return nil
 	}
 	if _, err := s.client.DeleteObject(ctx, params); err != nil {
-		return errors.Wrapf(err, "deleteKey, deleting object bucket: %s key: %s version: %v", s.Config.Bucket, key, params.VersionId)
+		return errors.Wrapf(err, "deleteKey, deleting object bucket: %s key: %s version: %v", s.Config.Bucket, key, aws.ToString(params.VersionId))
 	}
 	return nil
 }

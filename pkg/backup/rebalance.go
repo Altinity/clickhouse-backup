@@ -3,10 +3,11 @@ package backup
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -375,11 +376,7 @@ func (b *Backuper) getLiveParts(ctx context.Context, database, table string, dis
 // computeTableRebalancePlan - pure planning logic, mutates info.effectiveFree for Rule 3 allocations,
 // resolvePartSize is called only for parts created before Part.Size was introduced (#1268)
 func computeTableRebalancePlan(tm *metadata.TableMetadata, backupDiskTypes map[string]string, backupDiskEncrypted map[string]bool, liveParts map[string]livePart, policyName string, policyDisks map[string]struct{}, backupObjectDisks map[string]struct{}, info *rebalanceDisksInfo, resolvePartSize func(physicalSrcDisk, partName string) uint64) ([]partMove, error) {
-	srcDisks := make([]string, 0, len(tm.Parts))
-	for srcDisk := range tm.Parts {
-		srcDisks = append(srcDisks, srcDisk)
-	}
-	sort.Strings(srcDisks)
+	srcDisks := slices.Sorted(maps.Keys(tm.Parts))
 	var moves []partMove
 	for _, srcDisk := range srcDisks {
 		if _, isObject := backupObjectDisks[srcDisk]; isObject {
