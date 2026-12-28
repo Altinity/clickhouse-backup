@@ -1023,7 +1023,7 @@ func (s *S3) StatFileAbsolute(ctx context.Context, key string) (RemoteFile, erro
 		}
 		return nil, errors.Wrap(err, "S3 StatFileAbsolute HeadObject")
 	}
-	return &s3File{*head.ContentLength, *head.LastModified, string(head.StorageClass), key}, nil
+	return &s3File{*head.ContentLength, *head.LastModified, key}, nil
 }
 
 func (s *S3) Walk(ctx context.Context, s3Path string, recursive bool, process func(ctx context.Context, r RemoteFile) error) error {
@@ -1046,7 +1046,6 @@ func (s *S3) WalkAbsolute(ctx context.Context, prefix string, recursive bool, pr
 				s3Files <- &s3File{
 					*c.Size,
 					*c.LastModified,
-					string(c.StorageClass),
 					strings.TrimPrefix(*c.Key, prefix),
 				}
 			}
@@ -1319,7 +1318,6 @@ func (s *S3) enrichHeadParams(headParams *s3.HeadObjectInput) {
 type s3File struct {
 	size         int64
 	lastModified time.Time
-	storageClass string
 	name         string
 }
 
