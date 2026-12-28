@@ -1988,6 +1988,199 @@ var databaseMappingRE = regexp.MustCompile(`[\w+]:[\w+]`)
 var tableMappingRE = regexp.MustCompile(`[\w+]:[\w+]`)
 
 // httpRestoreHandler - restore a backup from local storage
+// restoreCommonOptions gathers the query options shared by the /backup/restore and
+// /backup/restore_remote handlers.
+type restoreCommonOptions struct {
+	tablePattern             string
+	databaseMappingToRestore []string
+	tableMappingToRestore    []string
+	partitionsToBackup       []string
+	schemaOnly               bool
+	dataOnly                 bool
+	dropExists               bool
+	ignoreDependencies       bool
+	rbac                     bool
+	rbacOnly                 bool
+	configs                  bool
+	configsOnly              bool
+	namedCollections         bool
+	namedCollectionsOnly     bool
+	skipProjections          []string
+	resume                   bool
+	restoreSchemaAsAttach    bool
+	replicatedCopyToDetached bool
+	skipEmptyTables          bool
+	skipKafkaKeeperHold      bool
+	embeddedOnClusterWorker  bool
+}
+
+// mappingParamNames returns the underscore and hyphen variants of a query parameter name.
+func mappingParamNames(name string) []string {
+	return []string{
+		strings.Replace(name, "_", "-", -1),
+		strings.Replace(name, "-", "_", -1),
+	}
+}
+
+// parseRestoreCommonQuery reads the options shared by restore and restore_remote and appends
+// their flags to fullCommand, starting from the operation name. On invalid mapping values it
+// answers the error and reports ok=false.
+func (api *APIServer) parseRestoreCommonQuery(w http.ResponseWriter, query url.Values, operation string, opts *restoreCommonOptions) (string, bool) {
+	fullCommand := operation
+	if tp, exist := query["table"]; exist {
+		opts.tablePattern = tp[0]
+		fullCommand = fmt.Sprintf("%s --tables=\"%s\"", fullCommand, opts.tablePattern)
+	}
+	for _, queryParamName := range mappingParamNames("restore_database_mapping") {
+		if databaseMappingQuery, exist := query[queryParamName]; exist {
+			for _, databaseMapping := range databaseMappingQuery {
+				mappingItems := strings.Split(databaseMapping, ",")
+				for _, m := range mappingItems {
+					if strings.Count(m, ":") != 1 || !databaseMappingRE.MatchString(m) {
+						api.writeError(w, http.StatusInternalServerError, operation, errors.Errorf("invalid values in restore_database_mapping %s", m))
+						return "", false
+					}
+				}
+				opts.databaseMappingToRestore = append(opts.databaseMappingToRestore, mappingItems...)
+			}
+			fullCommand = fmt.Sprintf("%s --restore-database-mapping=\"%s\"", fullCommand, strings.Join(opts.databaseMappingToRestore, ","))
+		}
+	}
+	// https://github.com/Altinity/clickhouse-backup/issues/937
+	for _, queryParamName := range mappingParamNames("restore_table_mapping") {
+		if tableMappingQuery, exist := query[queryParamName]; exist {
+			for _, tableMapping := range tableMappingQuery {
+				mappingItems := strings.Split(tableMapping, ",")
+				for _, m := range mappingItems {
+					if strings.Count(m, ":") != 1 || !tableMappingRE.MatchString(m) {
+						api.writeError(w, http.StatusInternalServerError, operation, errors.Errorf("invalid values in restore_table_mapping %s", m))
+						return "", false
+					}
+				}
+				opts.tableMappingToRestore = append(opts.tableMappingToRestore, mappingItems...)
+			}
+			fullCommand = fmt.Sprintf("%s --restore-table-mapping=\"%s\"", fullCommand, strings.Join(opts.tableMappingToRestore, ","))
+		}
+	}
+	if partitions, exist := query["partitions"]; exist {
+		opts.partitionsToBackup = append(opts.partitionsToBackup, partitions...)
+		fullCommand = fmt.Sprintf("%s --partitions=\"%s\"", fullCommand, strings.Join(partitions, "\" --partitions=\""))
+	}
+	if _, exist := query["schema"]; exist {
+		opts.schemaOnly = true
+		fullCommand += " --schema"
+	}
+	if _, exist := query["data"]; exist {
+		opts.dataOnly = true
+		fullCommand += " --data"
+	}
+	if _, exist := query["drop"]; exist {
+		opts.dropExists = true
+		fullCommand += " --drop"
+	}
+	if _, exist := query["rm"]; exist {
+		opts.dropExists = true
+		fullCommand += " --rm"
+	}
+	if _, exists := api.getQueryParameter(query, "ignore_dependencies"); exists {
+		opts.ignoreDependencies = true
+		fullCommand += " --ignore-dependencies"
+	}
+	if _, exist := query["rbac"]; exist {
+		opts.rbac = true
+		fullCommand += " --rbac"
+	}
+	if _, exist := api.getQueryParameter(query, "rbac-only"); exist {
+		opts.rbacOnly = true
+		fullCommand += " --rbac-only"
+	}
+	if _, exist := query["configs"]; exist {
+		opts.configs = true
+		fullCommand += " --configs"
+	}
+	if _, exist := api.getQueryParameter(query, "configs-only"); exist {
+		opts.configsOnly = true
+		fullCommand += " --configs-only"
+	}
+	if _, exist := api.getQueryParameter(query, "named-collections"); exist {
+		opts.namedCollections = true
+		fullCommand += " --named-collections"
+	}
+	if _, exist := api.getQueryParameter(query, "named-collections-only"); exist {
+		opts.namedCollectionsOnly = true
+		fullCommand += " --named-collections-only"
+	}
+	if skipProjectionsFromQuery, exist := api.getQueryParameter(query, "skip-projections"); exist {
+		opts.skipProjections = append(opts.skipProjections, skipProjectionsFromQuery)
+		fullCommand += " --skip-projections=" + strings.Join(opts.skipProjections, ",")
+	}
+	if _, exist := query["resumable"]; exist {
+		opts.resume = true
+		fullCommand += " --resumable"
+	}
+	if _, exist := query["resume"]; exist {
+		opts.resume = true
+		fullCommand += " --resume"
+	}
+	// https://github.com/Altinity/clickhouse-backup/issues/868
+	for _, paramName := range mappingParamNames("restore_schema_as_attach") {
+		if _, exist := api.getQueryParameter(query, paramName); exist {
+			opts.restoreSchemaAsAttach = true
+			fullCommand += " --restore-schema-as-attach"
+		}
+	}
+	// Handle replicated-copy-to-detached parameter
+	for _, paramName := range mappingParamNames("replicated_copy_to_detached") {
+		if _, exist := api.getQueryParameter(query, paramName); exist {
+			opts.replicatedCopyToDetached = true
+			fullCommand += " --replicated-copy-to-detached"
+		}
+	}
+	return fullCommand, true
+}
+
+// parseRestoreQueryTail reads the restore options parsed after the remote-only flags, plus
+// the trailing embedded worker and dry run flags.
+func (api *APIServer) parseRestoreQueryTail(query url.Values, fullCommand string, dryRun bool, cfg *config.Config, opts *restoreCommonOptions) string {
+	// Handle skip-empty-tables parameter
+	// https://github.com/Altinity/clickhouse-backup/issues/1265
+	for _, paramName := range mappingParamNames("skip_empty_tables") {
+		if _, exist := api.getQueryParameter(query, paramName); exist {
+			opts.skipEmptyTables = true
+			fullCommand += " --skip-empty-tables"
+		}
+	}
+	// https://github.com/Altinity/clickhouse-backup/issues/1120
+	if _, exist := api.getQueryParameter(query, "skip_kafka_keeper_hold"); exist {
+		opts.skipKafkaKeeperHold = true
+		fullCommand += " --skip-kafka-keeper-hold"
+	}
+	// Handle rebind-replica-path-if-exists parameter, overrides clickhouse.rebind_replica_path_if_exists for this request only
+	// https://github.com/Altinity/clickhouse-backup/issues/1428
+	for _, paramName := range mappingParamNames("rebind_replica_path_if_exists") {
+		if _, exist := api.getQueryParameter(query, paramName); exist {
+			cfg.ClickHouse.RebindReplicaPathIfExists = true
+			fullCommand += " --rebind-replica-path-if-exists"
+		}
+	}
+	// Handle drop-replica-if-exists parameter, overrides clickhouse.drop_replica_if_exists for this request only
+	// https://github.com/Altinity/clickhouse-backup/issues/1162
+	for _, paramName := range mappingParamNames("drop_replica_if_exists") {
+		if _, exist := api.getQueryParameter(query, paramName); exist {
+			cfg.ClickHouse.DropReplicaIfExists = true
+			fullCommand += " --drop-replica-if-exists"
+		}
+	}
+	if _, exist := api.getQueryParameter(query, "embedded-on-cluster-worker"); exist {
+		opts.embeddedOnClusterWorker = true
+		fullCommand += " --embedded-on-cluster-worker"
+	}
+	if dryRun {
+		fullCommand += " --dry-run"
+	}
+	return fullCommand
+}
+
 func (api *APIServer) httpRestoreHandler(w http.ResponseWriter, r *http.Request) {
 	// dry-run has no side effects, so it doesn't respect API.AllowParallel
 	_, dryRun := api.getQueryParameter(r.URL.Query(), "dry-run")
@@ -2001,223 +2194,19 @@ func (api *APIServer) httpRestoreHandler(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	vars := mux.Vars(r)
-	tablePattern := ""
-	databaseMappingToRestore := make([]string, 0)
-	tableMappingToRestore := make([]string, 0)
-	partitionsToBackup := make([]string, 0)
-	schemaOnly := false
-	dataOnly := false
-	dropExists := false
-	ignoreDependencies := false
-	restoreRBAC := false
-	rbacOnly := false
-	restoreConfigs := false
-	configsOnly := false
-	restoreNamedCollections := false
-	namedCollectionsOnly := false
-	skipProjections := make([]string, 0)
-	resume := false
-	restoreSchemaAsAttach := false
-	replicatedCopyToDetached := false
-	fullCommand := "restore"
 	operationId, _ := uuid.NewUUID()
-
 	query := r.URL.Query()
-	if tp, exist := query["table"]; exist {
-		tablePattern = tp[0]
-		fullCommand = fmt.Sprintf("%s --tables=\"%s\"", fullCommand, tablePattern)
+	opts := restoreCommonOptions{
+		databaseMappingToRestore: make([]string, 0),
+		tableMappingToRestore:    make([]string, 0),
+		partitionsToBackup:       make([]string, 0),
+		skipProjections:          make([]string, 0),
 	}
-	databaseMappingQueryParamName := "restore_database_mapping"
-	databaseMappingQueryParamNames := []string{
-		strings.Replace(databaseMappingQueryParamName, "_", "-", -1),
-		strings.Replace(databaseMappingQueryParamName, "-", "_", -1),
+	fullCommand, ok := api.parseRestoreCommonQuery(w, query, "restore", &opts)
+	if !ok {
+		return
 	}
-	for _, queryParamName := range databaseMappingQueryParamNames {
-		if databaseMappingQuery, exist := query[queryParamName]; exist {
-			for _, databaseMapping := range databaseMappingQuery {
-				mappingItems := strings.Split(databaseMapping, ",")
-				for _, m := range mappingItems {
-					if strings.Count(m, ":") != 1 || !databaseMappingRE.MatchString(m) {
-						api.writeError(w, http.StatusInternalServerError, "restore", errors.Errorf("invalid values in restore_database_mapping %s", m))
-						return
-
-					}
-				}
-				databaseMappingToRestore = append(databaseMappingToRestore, mappingItems...)
-			}
-
-			fullCommand = fmt.Sprintf("%s --restore-database-mapping=\"%s\"", fullCommand, strings.Join(databaseMappingToRestore, ","))
-		}
-	}
-
-	// https://github.com/Altinity/clickhouse-backup/issues/937
-	tableMappingQueryParamName := "restore_table_mapping"
-	tableMappingQueryParamNames := []string{
-		strings.Replace(tableMappingQueryParamName, "_", "-", -1),
-		strings.Replace(tableMappingQueryParamName, "-", "_", -1),
-	}
-	for _, queryParamName := range tableMappingQueryParamNames {
-		if tableMappingQuery, exist := query[queryParamName]; exist {
-			for _, tableMapping := range tableMappingQuery {
-				mappingItems := strings.Split(tableMapping, ",")
-				for _, m := range mappingItems {
-					if strings.Count(m, ":") != 1 || !tableMappingRE.MatchString(m) {
-						api.writeError(w, http.StatusInternalServerError, "restore", errors.Errorf("invalid values in restore_table_mapping %s", m))
-						return
-					}
-				}
-				tableMappingToRestore = append(tableMappingToRestore, mappingItems...)
-			}
-
-			fullCommand = fmt.Sprintf("%s --restore-table-mapping=\"%s\"", fullCommand, strings.Join(tableMappingToRestore, ","))
-		}
-	}
-
-	if partitions, exist := query["partitions"]; exist {
-		partitionsToBackup = append(partitionsToBackup, partitions...)
-		fullCommand = fmt.Sprintf("%s --partitions=\"%s\"", fullCommand, strings.Join(partitions, "\" --partitions=\""))
-	}
-	if _, exist := query["schema"]; exist {
-		schemaOnly = true
-		fullCommand += " --schema"
-	}
-	if _, exist := query["data"]; exist {
-		dataOnly = true
-		fullCommand += " --data"
-	}
-	if _, exist := query["drop"]; exist {
-		dropExists = true
-		fullCommand += " --drop"
-	}
-	if _, exist := query["rm"]; exist {
-		dropExists = true
-		fullCommand += " --rm"
-	}
-	if _, exists := api.getQueryParameter(query, "ignore_dependencies"); exists {
-		ignoreDependencies = true
-		fullCommand += " --ignore-dependencies"
-	}
-	if _, exist := query["rbac"]; exist {
-		restoreRBAC = true
-		fullCommand += " --rbac"
-	}
-	if _, exist := api.getQueryParameter(query, "rbac-only"); exist {
-		rbacOnly = true
-		fullCommand += " --rbac-only"
-	}
-	if _, exist := query["configs"]; exist {
-		restoreConfigs = true
-		fullCommand += " --configs"
-	}
-	if _, exist := api.getQueryParameter(query, "configs-only"); exist {
-		configsOnly = true
-		fullCommand += " --configs-only"
-	}
-	if _, exist := api.getQueryParameter(query, "named-collections"); exist {
-		restoreNamedCollections = true
-		fullCommand += " --named-collections"
-	}
-	if _, exist := api.getQueryParameter(query, "named-collections-only"); exist {
-		namedCollectionsOnly = true
-		fullCommand += " --named-collections-only"
-	}
-	if skipProjectionsFromQuery, exist := api.getQueryParameter(query, "skip-projections"); exist {
-		skipProjections = append(skipProjections, skipProjectionsFromQuery)
-		fullCommand += " --skip-projections=" + strings.Join(skipProjections, ",")
-	}
-	if _, exist := query["resumable"]; exist {
-		resume = true
-		fullCommand += " --resumable"
-	}
-	if _, exist := query["resume"]; exist {
-		resume = true
-		fullCommand += " --resume"
-	}
-
-	// https://github.com/Altinity/clickhouse-backup/issues/868
-	restoreSchemAsAttachParamName := "restore_schema_as_attach"
-	restoreSchemAsAttachParamNames := []string{
-		strings.Replace(restoreSchemAsAttachParamName, "_", "-", -1),
-		strings.Replace(restoreSchemAsAttachParamName, "-", "_", -1),
-	}
-	for _, paramName := range restoreSchemAsAttachParamNames {
-		if _, exist := api.getQueryParameter(query, paramName); exist {
-			restoreSchemaAsAttach = true
-			fullCommand += " --restore-schema-as-attach"
-		}
-	}
-
-	// Handle replicated-copy-to-detached parameter
-	replicatedCopyToDetachedParamName := "replicated_copy_to_detached"
-	replicatedCopyToDetachedParamNames := []string{
-		strings.Replace(replicatedCopyToDetachedParamName, "_", "-", -1),
-		strings.Replace(replicatedCopyToDetachedParamName, "-", "_", -1),
-	}
-	for _, paramName := range replicatedCopyToDetachedParamNames {
-		if _, exist := api.getQueryParameter(query, paramName); exist {
-			replicatedCopyToDetached = true
-			fullCommand += " --replicated-copy-to-detached"
-		}
-	}
-
-	// Handle skip-empty-tables parameter
-	// https://github.com/Altinity/clickhouse-backup/issues/1265
-	skipEmptyTables := false
-	skipEmptyTablesParamName := "skip_empty_tables"
-	skipEmptyTablesParamNames := []string{
-		strings.Replace(skipEmptyTablesParamName, "_", "-", -1),
-		strings.Replace(skipEmptyTablesParamName, "-", "_", -1),
-	}
-	for _, paramName := range skipEmptyTablesParamNames {
-		if _, exist := api.getQueryParameter(query, paramName); exist {
-			skipEmptyTables = true
-			fullCommand += " --skip-empty-tables"
-		}
-	}
-
-	// https://github.com/Altinity/clickhouse-backup/issues/1120
-	skipKafkaKeeperHold := false
-	if _, exist := api.getQueryParameter(query, "skip_kafka_keeper_hold"); exist {
-		skipKafkaKeeperHold = true
-		fullCommand += " --skip-kafka-keeper-hold"
-	}
-
-	// Handle rebind-replica-path-if-exists parameter, overrides clickhouse.rebind_replica_path_if_exists for this request only
-	// https://github.com/Altinity/clickhouse-backup/issues/1428
-	rebindReplicaPathParamName := "rebind_replica_path_if_exists"
-	rebindReplicaPathParamNames := []string{
-		strings.Replace(rebindReplicaPathParamName, "_", "-", -1),
-		strings.Replace(rebindReplicaPathParamName, "-", "_", -1),
-	}
-	for _, paramName := range rebindReplicaPathParamNames {
-		if _, exist := api.getQueryParameter(query, paramName); exist {
-			cfg.ClickHouse.RebindReplicaPathIfExists = true
-			fullCommand += " --rebind-replica-path-if-exists"
-		}
-	}
-
-	// Handle drop-replica-if-exists parameter, overrides clickhouse.drop_replica_if_exists for this request only
-	// https://github.com/Altinity/clickhouse-backup/issues/1162
-	dropReplicaParamName := "drop_replica_if_exists"
-	dropReplicaParamNames := []string{
-		strings.Replace(dropReplicaParamName, "_", "-", -1),
-		strings.Replace(dropReplicaParamName, "-", "_", -1),
-	}
-	for _, paramName := range dropReplicaParamNames {
-		if _, exist := api.getQueryParameter(query, paramName); exist {
-			cfg.ClickHouse.DropReplicaIfExists = true
-			fullCommand += " --drop-replica-if-exists"
-		}
-	}
-
-	embeddedOnClusterWorker := false
-	if _, exist := api.getQueryParameter(query, "embedded-on-cluster-worker"); exist {
-		embeddedOnClusterWorker = true
-		fullCommand += " --embedded-on-cluster-worker"
-	}
-	if dryRun {
-		fullCommand += " --dry-run"
-	}
+	fullCommand = api.parseRestoreQueryTail(query, fullCommand, dryRun, cfg, &opts)
 
 	name := utils.CleanBackupName(vars["name"])
 	fullCommand += fmt.Sprintf(" %s", name)
@@ -2233,10 +2222,10 @@ func (api *APIServer) httpRestoreHandler(w http.ResponseWriter, r *http.Request)
 	if dryRun {
 		commandId, _ := status.Current.Start(fullCommand)
 		b := backup.NewBackuper(cfg)
-		b.EmbeddedOnClusterWorker = embeddedOnClusterWorker
-		b.SkipKafkaKeeperHold = skipKafkaKeeperHold
+		b.EmbeddedOnClusterWorker = opts.embeddedOnClusterWorker
+		b.SkipKafkaKeeperHold = opts.skipKafkaKeeperHold
 		b.DryRun = true
-		err = b.Restore(name, tablePattern, databaseMappingToRestore, tableMappingToRestore, partitionsToBackup, skipProjections, schemaOnly, dataOnly, dropExists, ignoreDependencies, restoreRBAC, rbacOnly, restoreConfigs, configsOnly, restoreNamedCollections, namedCollectionsOnly, resume, restoreSchemaAsAttach, replicatedCopyToDetached, skipEmptyTables, api.clickhouseBackupVersion, commandId)
+		err = b.Restore(name, opts.tablePattern, opts.databaseMappingToRestore, opts.tableMappingToRestore, opts.partitionsToBackup, opts.skipProjections, opts.schemaOnly, opts.dataOnly, opts.dropExists, opts.ignoreDependencies, opts.rbac, opts.rbacOnly, opts.configs, opts.configsOnly, opts.namedCollections, opts.namedCollectionsOnly, opts.resume, opts.restoreSchemaAsAttach, opts.replicatedCopyToDetached, opts.skipEmptyTables, api.clickhouseBackupVersion, commandId)
 		status.Current.SetResult(commandId, b.DryRunResult.JSONString())
 		status.Current.Stop(commandId, err)
 		api.sendDryRunReport(w, "restore", b, err)
@@ -2247,9 +2236,9 @@ func (api *APIServer) httpRestoreHandler(w http.ResponseWriter, r *http.Request)
 	go func() {
 		err, _ := api.metrics.ExecuteWithMetrics("restore", 0, func() error {
 			b := backup.NewBackuper(cfg)
-			b.EmbeddedOnClusterWorker = embeddedOnClusterWorker
-			b.SkipKafkaKeeperHold = skipKafkaKeeperHold
-			return b.Restore(name, tablePattern, databaseMappingToRestore, tableMappingToRestore, partitionsToBackup, skipProjections, schemaOnly, dataOnly, dropExists, ignoreDependencies, restoreRBAC, rbacOnly, restoreConfigs, configsOnly, restoreNamedCollections, namedCollectionsOnly, resume, restoreSchemaAsAttach, replicatedCopyToDetached, skipEmptyTables, api.clickhouseBackupVersion, commandId)
+			b.EmbeddedOnClusterWorker = opts.embeddedOnClusterWorker
+			b.SkipKafkaKeeperHold = opts.skipKafkaKeeperHold
+			return b.Restore(name, opts.tablePattern, opts.databaseMappingToRestore, opts.tableMappingToRestore, opts.partitionsToBackup, opts.skipProjections, opts.schemaOnly, opts.dataOnly, opts.dropExists, opts.ignoreDependencies, opts.rbac, opts.rbacOnly, opts.configs, opts.configsOnly, opts.namedCollections, opts.namedCollectionsOnly, opts.resume, opts.restoreSchemaAsAttach, opts.replicatedCopyToDetached, opts.skipEmptyTables, api.clickhouseBackupVersion, commandId)
 		})
 		if metricsErr := api.UpdateBackupMetrics(context.Background(), true); metricsErr != nil {
 			log.Error().Stack().Err(metricsErr).Msgf("UpdateBackupMetrics return error")
@@ -2287,166 +2276,19 @@ func (api *APIServer) httpRestoreRemoteHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 	vars := mux.Vars(r)
-	tablePattern := ""
-	databaseMappingToRestore := make([]string, 0)
-	tableMappingToRestore := make([]string, 0)
-	partitionsToBackup := make([]string, 0)
-	schemaOnly := false
-	dataOnly := false
-	dropExists := false
-	ignoreDependencies := false
-	restoreRBAC := false
-	rbacOnly := false
-	restoreConfigs := false
-	configsOnly := false
-	restoreNamedCollections := false
-	namedCollectionsOnly := false
-	skipProjections := make([]string, 0)
-	resume := false
-	restoreSchemaAsAttach := false
-	replicatedCopyToDetached := false
-	hardlinkExistsFiles := false
-	fullCommand := "restore_remote"
 	operationId, _ := uuid.NewUUID()
-
 	query := r.URL.Query()
-	if tp, exist := query["table"]; exist {
-		tablePattern = tp[0]
-		fullCommand = fmt.Sprintf("%s --tables=\"%s\"", fullCommand, tablePattern)
+	opts := restoreCommonOptions{
+		databaseMappingToRestore: make([]string, 0),
+		tableMappingToRestore:    make([]string, 0),
+		partitionsToBackup:       make([]string, 0),
+		skipProjections:          make([]string, 0),
 	}
-	databaseMappingQueryParamName := "restore_database_mapping"
-	databaseMappingQueryParamNames := []string{
-		strings.Replace(databaseMappingQueryParamName, "_", "-", -1),
-		strings.Replace(databaseMappingQueryParamName, "-", "_", -1),
+	fullCommand, ok := api.parseRestoreCommonQuery(w, query, "restore_remote", &opts)
+	if !ok {
+		return
 	}
-	for _, queryParamName := range databaseMappingQueryParamNames {
-		if databaseMappingQuery, exist := query[queryParamName]; exist {
-			for _, databaseMapping := range databaseMappingQuery {
-				mappingItems := strings.Split(databaseMapping, ",")
-				for _, m := range mappingItems {
-					if strings.Count(m, ":") != 1 || !databaseMappingRE.MatchString(m) {
-						api.writeError(w, http.StatusInternalServerError, "restore_remote", errors.Errorf("invalid values in restore_database_mapping %s", m))
-						return
-
-					}
-				}
-				databaseMappingToRestore = append(databaseMappingToRestore, mappingItems...)
-			}
-
-			fullCommand = fmt.Sprintf("%s --restore-database-mapping=\"%s\"", fullCommand, strings.Join(databaseMappingToRestore, ","))
-		}
-	}
-
-	// https://github.com/Altinity/clickhouse-backup/issues/937
-	tableMappingQueryParamName := "restore_table_mapping"
-	tableMappingQueryParamNames := []string{
-		strings.Replace(tableMappingQueryParamName, "_", "-", -1),
-		strings.Replace(tableMappingQueryParamName, "-", "_", -1),
-	}
-	for _, queryParamName := range tableMappingQueryParamNames {
-		if tableMappingQuery, exist := query[queryParamName]; exist {
-			for _, tableMapping := range tableMappingQuery {
-				mappingItems := strings.Split(tableMapping, ",")
-				for _, m := range mappingItems {
-					if strings.Count(m, ":") != 1 || !tableMappingRE.MatchString(m) {
-						api.writeError(w, http.StatusInternalServerError, "restore_remote", errors.Errorf("invalid values in restore_table_mapping %s", m))
-						return
-					}
-				}
-				tableMappingToRestore = append(tableMappingToRestore, mappingItems...)
-			}
-
-			fullCommand = fmt.Sprintf("%s --restore-table-mapping=\"%s\"", fullCommand, strings.Join(tableMappingToRestore, ","))
-		}
-	}
-
-	if partitions, exist := query["partitions"]; exist {
-		partitionsToBackup = append(partitionsToBackup, partitions...)
-		fullCommand = fmt.Sprintf("%s --partitions=\"%s\"", fullCommand, strings.Join(partitions, "\" --partitions=\""))
-	}
-	if _, exist := query["schema"]; exist {
-		schemaOnly = true
-		fullCommand += " --schema"
-	}
-	if _, exist := query["data"]; exist {
-		dataOnly = true
-		fullCommand += " --data"
-	}
-	if _, exist := query["drop"]; exist {
-		dropExists = true
-		fullCommand += " --drop"
-	}
-	if _, exist := query["rm"]; exist {
-		dropExists = true
-		fullCommand += " --rm"
-	}
-	if _, exists := api.getQueryParameter(query, "ignore_dependencies"); exists {
-		ignoreDependencies = true
-		fullCommand += " --ignore-dependencies"
-	}
-	if _, exist := query["rbac"]; exist {
-		restoreRBAC = true
-		fullCommand += " --rbac"
-	}
-	if _, exist := api.getQueryParameter(query, "rbac-only"); exist {
-		rbacOnly = true
-		fullCommand += " --rbac-only"
-	}
-	if _, exist := query["configs"]; exist {
-		restoreConfigs = true
-		fullCommand += " --configs"
-	}
-	if _, exist := api.getQueryParameter(query, "configs-only"); exist {
-		configsOnly = true
-		fullCommand += " --configs-only"
-	}
-	if _, exist := api.getQueryParameter(query, "named-collections"); exist {
-		restoreNamedCollections = true
-		fullCommand += " --named-collections"
-	}
-	if _, exist := api.getQueryParameter(query, "named-collections-only"); exist {
-		namedCollectionsOnly = true
-		fullCommand += " --named-collections-only"
-	}
-	if skipProjectionsFromQuery, exist := api.getQueryParameter(query, "skip-projections"); exist {
-		skipProjections = append(skipProjections, skipProjectionsFromQuery)
-		fullCommand += " --skip-projections=" + strings.Join(skipProjections, ",")
-	}
-	if _, exist := query["resumable"]; exist {
-		resume = true
-		fullCommand += " --resumable"
-	}
-	if _, exist := query["resume"]; exist {
-		resume = true
-		fullCommand += " --resume"
-	}
-
-	// https://github.com/Altinity/clickhouse-backup/issues/868
-	restoreSchemAsAttachParamName := "restore_schema_as_attach"
-	restoreSchemAsAttachParamNames := []string{
-		strings.Replace(restoreSchemAsAttachParamName, "_", "-", -1),
-		strings.Replace(restoreSchemAsAttachParamName, "-", "_", -1),
-	}
-	for _, paramName := range restoreSchemAsAttachParamNames {
-		if _, exist := api.getQueryParameter(query, paramName); exist {
-			restoreSchemaAsAttach = true
-			fullCommand += " --restore-schema-as-attach"
-		}
-	}
-
-	// Handle replicated-copy-to-detached parameter
-	replicatedCopyToDetachedParamName := "replicated_copy_to_detached"
-	replicatedCopyToDetachedParamNames := []string{
-		strings.Replace(replicatedCopyToDetachedParamName, "_", "-", -1),
-		strings.Replace(replicatedCopyToDetachedParamName, "-", "_", -1),
-	}
-	for _, paramName := range replicatedCopyToDetachedParamNames {
-		if _, exist := api.getQueryParameter(query, paramName); exist {
-			replicatedCopyToDetached = true
-			fullCommand += " --replicated-copy-to-detached"
-		}
-	}
-
+	hardlinkExistsFiles := false
 	if _, exist := api.getQueryParameter(query, "hardlink_exists_files"); exist {
 		hardlinkExistsFiles = true
 		fullCommand += " --hardlink-exists-files"
@@ -2469,72 +2311,13 @@ func (api *APIServer) httpRestoreRemoteHandler(w http.ResponseWriter, r *http.Re
 		diskLimit = parsedDiskLimit
 		fullCommand += fmt.Sprintf(" --disk-limit=%d", diskLimit)
 	}
-
 	// https://github.com/Altinity/clickhouse-backup/issues/780
 	streaming := false
 	if _, exist := api.getQueryParameter(query, "streaming"); exist {
 		streaming = true
 		fullCommand += " --streaming"
 	}
-
-	// Handle skip-empty-tables parameter
-	// https://github.com/Altinity/clickhouse-backup/issues/1265
-	skipEmptyTables := false
-	skipEmptyTablesParamName := "skip_empty_tables"
-	skipEmptyTablesParamNames := []string{
-		strings.Replace(skipEmptyTablesParamName, "_", "-", -1),
-		strings.Replace(skipEmptyTablesParamName, "-", "_", -1),
-	}
-	for _, paramName := range skipEmptyTablesParamNames {
-		if _, exist := api.getQueryParameter(query, paramName); exist {
-			skipEmptyTables = true
-			fullCommand += " --skip-empty-tables"
-		}
-	}
-
-	// https://github.com/Altinity/clickhouse-backup/issues/1120
-	skipKafkaKeeperHold := false
-	if _, exist := api.getQueryParameter(query, "skip_kafka_keeper_hold"); exist {
-		skipKafkaKeeperHold = true
-		fullCommand += " --skip-kafka-keeper-hold"
-	}
-
-	// Handle rebind-replica-path-if-exists parameter, overrides clickhouse.rebind_replica_path_if_exists for this request only
-	// https://github.com/Altinity/clickhouse-backup/issues/1428
-	rebindReplicaPathParamName := "rebind_replica_path_if_exists"
-	rebindReplicaPathParamNames := []string{
-		strings.Replace(rebindReplicaPathParamName, "_", "-", -1),
-		strings.Replace(rebindReplicaPathParamName, "-", "_", -1),
-	}
-	for _, paramName := range rebindReplicaPathParamNames {
-		if _, exist := api.getQueryParameter(query, paramName); exist {
-			cfg.ClickHouse.RebindReplicaPathIfExists = true
-			fullCommand += " --rebind-replica-path-if-exists"
-		}
-	}
-
-	// Handle drop-replica-if-exists parameter, overrides clickhouse.drop_replica_if_exists for this request only
-	// https://github.com/Altinity/clickhouse-backup/issues/1162
-	dropReplicaParamName := "drop_replica_if_exists"
-	dropReplicaParamNames := []string{
-		strings.Replace(dropReplicaParamName, "_", "-", -1),
-		strings.Replace(dropReplicaParamName, "-", "_", -1),
-	}
-	for _, paramName := range dropReplicaParamNames {
-		if _, exist := api.getQueryParameter(query, paramName); exist {
-			cfg.ClickHouse.DropReplicaIfExists = true
-			fullCommand += " --drop-replica-if-exists"
-		}
-	}
-
-	embeddedOnClusterWorker := false
-	if _, exist := api.getQueryParameter(query, "embedded-on-cluster-worker"); exist {
-		embeddedOnClusterWorker = true
-		fullCommand += " --embedded-on-cluster-worker"
-	}
-	if dryRun {
-		fullCommand += " --dry-run"
-	}
+	fullCommand = api.parseRestoreQueryTail(query, fullCommand, dryRun, cfg, &opts)
 
 	name := utils.CleanBackupName(vars["name"])
 	fullCommand += fmt.Sprintf(" %s", name)
@@ -2550,11 +2333,11 @@ func (api *APIServer) httpRestoreRemoteHandler(w http.ResponseWriter, r *http.Re
 	if dryRun {
 		commandId, _ := status.Current.Start(fullCommand)
 		b := backup.NewBackuper(cfg)
-		b.EmbeddedOnClusterWorker = embeddedOnClusterWorker
-		b.SkipKafkaKeeperHold = skipKafkaKeeperHold
+		b.EmbeddedOnClusterWorker = opts.embeddedOnClusterWorker
+		b.SkipKafkaKeeperHold = opts.skipKafkaKeeperHold
 		b.DryRun = true
 		b.DiskLimit = diskLimit
-		err = b.RestoreFromRemote(name, tablePattern, databaseMappingToRestore, tableMappingToRestore, partitionsToBackup, skipProjections, schemaOnly, dataOnly, dropExists, ignoreDependencies, restoreRBAC, rbacOnly, restoreConfigs, configsOnly, restoreNamedCollections, namedCollectionsOnly, resume, restoreSchemaAsAttach, replicatedCopyToDetached, skipEmptyTables, hardlinkExistsFiles, streaming, api.clickhouseBackupVersion, commandId)
+		err = b.RestoreFromRemote(name, opts.tablePattern, opts.databaseMappingToRestore, opts.tableMappingToRestore, opts.partitionsToBackup, opts.skipProjections, opts.schemaOnly, opts.dataOnly, opts.dropExists, opts.ignoreDependencies, opts.rbac, opts.rbacOnly, opts.configs, opts.configsOnly, opts.namedCollections, opts.namedCollectionsOnly, opts.resume, opts.restoreSchemaAsAttach, opts.replicatedCopyToDetached, opts.skipEmptyTables, hardlinkExistsFiles, streaming, api.clickhouseBackupVersion, commandId)
 		status.Current.SetResult(commandId, b.DryRunResult.JSONString())
 		status.Current.Stop(commandId, err)
 		api.sendDryRunReport(w, "restore_remote", b, err)
@@ -2565,10 +2348,10 @@ func (api *APIServer) httpRestoreRemoteHandler(w http.ResponseWriter, r *http.Re
 	go func() {
 		err, _ := api.metrics.ExecuteWithMetrics("restore_remote", 0, func() error {
 			b := backup.NewBackuper(cfg)
-			b.EmbeddedOnClusterWorker = embeddedOnClusterWorker
-			b.SkipKafkaKeeperHold = skipKafkaKeeperHold
+			b.EmbeddedOnClusterWorker = opts.embeddedOnClusterWorker
+			b.SkipKafkaKeeperHold = opts.skipKafkaKeeperHold
 			b.DiskLimit = diskLimit
-			return b.RestoreFromRemote(name, tablePattern, databaseMappingToRestore, tableMappingToRestore, partitionsToBackup, skipProjections, schemaOnly, dataOnly, dropExists, ignoreDependencies, restoreRBAC, rbacOnly, restoreConfigs, configsOnly, restoreNamedCollections, namedCollectionsOnly, resume, restoreSchemaAsAttach, replicatedCopyToDetached, skipEmptyTables, hardlinkExistsFiles, streaming, api.clickhouseBackupVersion, commandId)
+			return b.RestoreFromRemote(name, opts.tablePattern, opts.databaseMappingToRestore, opts.tableMappingToRestore, opts.partitionsToBackup, opts.skipProjections, opts.schemaOnly, opts.dataOnly, opts.dropExists, opts.ignoreDependencies, opts.rbac, opts.rbacOnly, opts.configs, opts.configsOnly, opts.namedCollections, opts.namedCollectionsOnly, opts.resume, opts.restoreSchemaAsAttach, opts.replicatedCopyToDetached, opts.skipEmptyTables, hardlinkExistsFiles, streaming, api.clickhouseBackupVersion, commandId)
 		})
 		if metricsErr := api.UpdateBackupMetrics(context.Background(), true); metricsErr != nil {
 			log.Error().Stack().Err(metricsErr).Msgf("UpdateBackupMetrics return error")
