@@ -707,6 +707,43 @@ func testAPIBackupClean(r *require.Assertions, env *TestEnvironment) {
 	r.NotContains(out, "\"status\":\"error\"")
 
 	runClickHouseClientInsertSystemBackupActions(r, env, []string{"clean", "clean_remote_broken", "clean_local_broken"}, false)
+
+	testAPIBackupCleanBrokenRetention(r, env)
+}
+
+// testAPIBackupCleanBrokenRetention verifies https://github.com/Altinity/clickhouse-backup/issues/1772
+func testAPIBackupCleanBrokenRetention(r *require.Assertions, env *TestEnvironment) {
+	log.Debug().Msg("Check clean_broken_retention via system.backup_actions")
+	tc := s3CleanBrokenRetentionCase()
+	_, objRoot := env.resolveConfigPaths(r, tc.configFile)
+	objRoot = tc.pathPrefix + objRoot
+	suffix := time.Now().UnixNano()
+	orphan := fmt.Sprintf("api_cbr_orphan_%d", suffix)
+	orphanKept := fmt.Sprintf("api_cbr_keep_%d", suffix)
+	for _, name := range []string{orphan, orphanKept} {
+		tc.plant(env, r, objRoot, name)
+		tc.assertExists(env, r, objRoot, name)
+	}
+	runCommand := func(command string) {
+		runClickHouseClientInsertSystemBackupActions(r, env, []string{command}, true)
+		var commandStatus, commandError string
+		r.NoError(env.ch.SelectSingleRowNoCtx(&commandStatus, "SELECT status FROM system.backup_actions WHERE command=?", command))
+		r.NoError(env.ch.SelectSingleRowNoCtx(&commandError, "SELECT error FROM system.backup_actions WHERE command=?", command))
+		r.Equal(status.SuccessStatus, commandStatus, "%s error: %s", command, commandError)
+	}
+	includeArg := fmt.Sprintf("--include=api_cbr_*_%d", suffix)
+
+	// without --commit nothing is deleted
+	runCommand("clean_broken_retention " + includeArg)
+	tc.assertExists(env, r, objRoot, orphan)
+	tc.assertExists(env, r, objRoot, orphanKept)
+
+	runCommand("clean_broken_retention --commit " + includeArg + " --exclude=" + orphanKept)
+	tc.assertGone(env, r, objRoot, orphan)
+	tc.assertExists(env, r, objRoot, orphanKept)
+
+	runCommand("clean_broken_retention --commit " + includeArg)
+	tc.assertGone(env, r, objRoot, orphanKept)
 }
 
 // testAPIBackupActionsSkipCommands verifies https://github.com/Altinity/clickhouse-backup/issues/1359

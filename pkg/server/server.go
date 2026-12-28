@@ -451,7 +451,7 @@ func (api *APIServer) actions(w http.ResponseWriter, r *http.Request) {
 				api.writeError(w, http.StatusInternalServerError, row.Command, err)
 				return
 			}
-		case "create", "restore", "upload", "download", "create_remote", "restore_remote", "restore_cloud", "list", "rebase", "rebalance":
+		case "create", "restore", "upload", "download", "create_remote", "restore_remote", "restore_cloud", "list", "rebase", "rebalance", "clean_broken_retention":
 			actionsResults, err = api.actionsAsyncCommandsHandler(command, args, row, actionsResults)
 			if err != nil {
 				api.writeError(w, http.StatusInternalServerError, row.Command, err)

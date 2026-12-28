@@ -934,6 +934,11 @@ INSERT INTO system.backup_actions(command) VALUES ('tables --remote-backup=backu
 SELECT status, error, result FROM system.backup_actions WHERE command='tables --remote-backup=backup_name';
 ```
 
+`clean_broken_retention` accepts the same arguments as the CLI command (`--commit`, `--include`, `--exclude`) and runs asynchronously. Without `--commit` nothing is deleted, the orphans which would be deleted are only written to the API server log:
+```sql
+INSERT INTO system.backup_actions(command) VALUES ('clean_broken_retention --commit --include=prod-*');
+```
+
 ### GET /backup/actions
 
 Display a list of all operations from start of API server: `curl -s localhost:7171/backup/actions | jq .`

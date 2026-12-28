@@ -1159,7 +1159,7 @@ func newRootCommand() *cli.Command {
 			Description: "Walks top-level of remote `path` and `object_disks_path`, batch-deletes (with retry) every entry that is not a live backup and is not excluded by --exclude globs and is matched by --include globs (if provided). Object disk orphans are deleted in parallel with progress tracking. Pass --commit to actually delete; without it the command only logs what would be deleted.",
 			Action: func(ctx context.Context, c *cli.Command) error {
 				b := backup.NewBackuper(config.GetConfigFromCli(c))
-				return b.CleanBrokenRetention(status.NotFromAPI, c.StringSlice("include"), c.StringSlice("exclude"), c.Bool("commit"))
+				return b.CleanBrokenRetention(commandIdFromCli(c), c.StringSlice("include"), c.StringSlice("exclude"), c.Bool("commit"))
 			},
 			Flags: []cli.Flag{
 				&cli.StringSliceFlag{
