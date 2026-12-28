@@ -1626,6 +1626,20 @@ func (b *Backuper) decryptNamedCollectionData(data []byte, keyHex string) ([]byt
 // sipHash128Keyed computes 128-bit SipHash (2-4) for the given data and 128-bit key (k0,k1).
 // It returns (lo, hi) where ClickHouse serializes them as little-endian UInt64 (lo first, hi second).
 func sipHash128Keyed(k0, k1 uint64, data []byte) (uint64, uint64) {
+	v0, v1, v2, v3 := sipHashCore24(k0, k1, data)
+	return v0 ^ v1, v2 ^ v3
+}
+
+// sipHash64 computes 64-bit SipHash(2-4) with the given 128-bit key (k0,k1).
+// ClickHouse's sipHash64() uses k0=k1=0 by default.
+func sipHash64(k0, k1 uint64, data []byte) uint64 {
+	v0, v1, v2, v3 := sipHashCore24(k0, k1, data)
+	return v0 ^ v1 ^ v2 ^ v3
+}
+
+// sipHashCore24 runs the shared SipHash-2-4 pipeline for both output widths and returns
+// the finalized state; the callers only differ in how they fold v0..v3.
+func sipHashCore24(k0, k1 uint64, data []byte) (uint64, uint64, uint64, uint64) {
 	// Initialization as in SipHash spec
 	v0 := uint64(0x736f6d6570736575) ^ k0
 	v1 := uint64(0x646f72616e646f6d) ^ k1
@@ -1681,65 +1695,7 @@ func sipHash128Keyed(k0, k1 uint64, data []byte) (uint64, uint64) {
 	sipRound()
 	sipRound()
 
-	lo := v0 ^ v1
-	hi := v2 ^ v3
-	return lo, hi
-}
-
-// sipHash64 computes 64-bit SipHash(2-4) with the given 128-bit key (k0,k1).
-// ClickHouse's sipHash64() uses k0=k1=0 by default.
-func sipHash64(k0, k1 uint64, data []byte) uint64 {
-	v0 := uint64(0x736f6d6570736575) ^ k0
-	v1 := uint64(0x646f72616e646f6d) ^ k1
-	v2 := uint64(0x6c7967656e657261) ^ k0
-	v3 := uint64(0x7465646279746573) ^ k1
-
-	rotl := func(x uint64, b uint) uint64 { return (x << b) | (x >> (64 - b)) }
-	sipRound := func() {
-		v0 += v1
-		v1 = rotl(v1, 13)
-		v1 ^= v0
-		v0 = rotl(v0, 32)
-
-		v2 += v3
-		v3 = rotl(v3, 16)
-		v3 ^= v2
-
-		v0 += v3
-		v3 = rotl(v3, 21)
-		v3 ^= v0
-
-		v2 += v1
-		v1 = rotl(v1, 17)
-		v1 ^= v2
-		v2 = rotl(v2, 32)
-	}
-
-	n := len(data)
-	i := 0
-	for ; i+8 <= n; i += 8 {
-		m := binary.LittleEndian.Uint64(data[i : i+8])
-		v3 ^= m
-		sipRound()
-		sipRound()
-		v0 ^= m
-	}
-
-	var tail [8]byte
-	copy(tail[:], data[i:])
-	tail[7] = byte(n)
-	m := binary.LittleEndian.Uint64(tail[:])
-	v3 ^= m
-	sipRound()
-	sipRound()
-	v0 ^= m
-
-	v2 ^= 0xff
-	sipRound()
-	sipRound()
-	sipRound()
-	sipRound()
-	return v0 ^ v1 ^ v2 ^ v3
+	return v0, v1, v2, v3
 }
 
 func (b *Backuper) restoreBackupRelatedDir(backupName, backupPrefixDir, destinationDir string, disks []clickhouse.Disk, skipPatterns []string) error {
