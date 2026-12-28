@@ -1128,6 +1128,120 @@ func (api *APIServer) sendDryRunReport(w http.ResponseWriter, operation string, 
 }
 
 // httpCreateHandler - create a backup
+// createCommonOptions collects the query options shared by the /backup/create and
+// /backup/create_remote handlers; the callers decide which extra flags apply.
+type createCommonOptions struct {
+	tablePattern            string
+	diffFrom                string
+	diffFromRemote          string
+	partitionsToBackup      []string
+	backupName              string
+	schemaOnly              bool
+	rbac                    bool
+	rbacOnly                bool
+	configs                 bool
+	configsOnly             bool
+	namedCollections        bool
+	namedCollectionsOnly    bool
+	skipCheckPartsColumns   bool
+	skipProjections         []string
+	deleteSource            bool
+	resume                  bool
+	streaming               bool
+	embeddedOnClusterWorker bool
+}
+
+// parseCreateQuery reads the shared create options from the query and appends the
+// corresponding flags to fullCommand. remote enables the create_remote-only flags
+// (diff-from, printed diff-from-remote, delete-source, streaming); dryRun appends
+// --dry-run before the backup name, as both handlers did.
+func (api *APIServer) parseCreateQuery(query url.Values, fullCommand string, remote, dryRun bool, opts *createCommonOptions) string {
+	if tp, exist := query["table"]; exist {
+		opts.tablePattern = tp[0]
+		fullCommand = fmt.Sprintf("%s --tables=\"%s\"", fullCommand, opts.tablePattern)
+	}
+	if remote {
+		if df, exist := api.getQueryParameter(query, "diff-from"); exist {
+			opts.diffFrom = df
+			fullCommand = fmt.Sprintf("%s --diff-from=\"%s\"", fullCommand, opts.diffFrom)
+		}
+	}
+	if baseBackup, exists := api.getQueryParameter(query, "diff-from-remote"); exists {
+		opts.diffFromRemote = baseBackup
+		if remote {
+			fullCommand = fmt.Sprintf("%s --diff-from-remote=\"%s\"", fullCommand, opts.diffFromRemote)
+		}
+	}
+	if partitions, exist := query["partitions"]; exist {
+		opts.partitionsToBackup = append(opts.partitionsToBackup, partitions...)
+		fullCommand = fmt.Sprintf("%s --partitions=\"%s\"", fullCommand, strings.Join(partitions, "\" --partitions=\""))
+	}
+	if _, exist := query["schema"]; exist {
+		opts.schemaOnly = true
+		fullCommand += " --schema"
+	}
+	if _, exist := query["rbac"]; exist {
+		opts.rbac = true
+		fullCommand += " --rbac"
+	}
+	if _, exist := api.getQueryParameter(query, "rbac-only"); exist {
+		opts.rbacOnly = true
+		fullCommand += " --rbac-only"
+	}
+	if _, exist := query["configs"]; exist {
+		opts.configs = true
+		fullCommand += " --configs"
+	}
+	if _, exist := api.getQueryParameter(query, "configs-only"); exist {
+		opts.configsOnly = true
+		fullCommand += " --configs-only"
+	}
+	if _, exist := api.getQueryParameter(query, "named-collections"); exist {
+		opts.namedCollections = true
+		fullCommand += " --named-collections"
+	}
+	if _, exist := api.getQueryParameter(query, "named-collections-only"); exist {
+		opts.namedCollectionsOnly = true
+		fullCommand += " --named-collections-only"
+	}
+	if _, exist := api.getQueryParameter(query, "skip-check-parts-columns"); exist {
+		opts.skipCheckPartsColumns = true
+		fullCommand += " --skip-check-parts-columns"
+	}
+	if skipProjectionsFromQuery, exist := api.getQueryParameter(query, "skip-projections"); exist {
+		opts.skipProjections = append(opts.skipProjections, skipProjectionsFromQuery)
+		fullCommand += " --skip-projections=" + strings.Join(opts.skipProjections, ",")
+	}
+	if remote {
+		if _, exist := api.getQueryParameter(query, "delete-source"); exist {
+			opts.deleteSource = true
+			fullCommand += " --delete-source"
+		}
+	}
+	if _, exist := query["resume"]; exist {
+		opts.resume = true
+		fullCommand += " --resume"
+	}
+	if remote {
+		if _, exist := query["streaming"]; exist {
+			opts.streaming = true
+			fullCommand += " --streaming"
+		}
+	}
+	if _, exist := api.getQueryParameter(query, "embedded-on-cluster-worker"); exist {
+		opts.embeddedOnClusterWorker = true
+		fullCommand += " --embedded-on-cluster-worker"
+	}
+	if dryRun {
+		fullCommand += " --dry-run"
+	}
+	if name, exist := query["name"]; exist {
+		opts.backupName = utils.CleanBackupName(name[0])
+		fullCommand = fmt.Sprintf("%s %s", fullCommand, opts.backupName)
+	}
+	return fullCommand
+}
+
 func (api *APIServer) httpCreateHandler(w http.ResponseWriter, r *http.Request) {
 	// dry-run has no side effects, so it doesn't respect API.AllowParallel
 	_, dryRun := api.getQueryParameter(r.URL.Query(), "dry-run")
@@ -1140,92 +1254,19 @@ func (api *APIServer) httpCreateHandler(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		return
 	}
-	tablePattern := ""
-	diffFromRemote := ""
-	partitionsToBackup := make([]string, 0)
-	backupName := backup.NewBackupName()
-	schemaOnly := false
-	createRBAC := false
-	rbacOnly := false
-	createConfigs := false
-	configsOnly := false
-	createNamedCollections := false
-	namedCollectionsOnly := false
-	checkPartsColumns := true
-	skipProjections := make([]string, 0)
-	resume := false
-	fullCommand := "create"
 	query := r.URL.Query()
 	operationId, _ := uuid.NewUUID()
-
-	if tp, exist := query["table"]; exist {
-		tablePattern = tp[0]
-		fullCommand = fmt.Sprintf("%s --tables=\"%s\"", fullCommand, tablePattern)
+	opts := createCommonOptions{
+		partitionsToBackup: make([]string, 0),
+		skipProjections:    make([]string, 0),
+		backupName:         backup.NewBackupName(),
+		// the create API has always forwarded the query flag value as skipCheckPartsColumns
+		skipCheckPartsColumns: true,
 	}
-	if baseBackup, exists := api.getQueryParameter(query, "diff-from-remote"); exists {
-		diffFromRemote = baseBackup
-	}
-	if partitions, exist := query["partitions"]; exist {
-		partitionsToBackup = append(partitionsToBackup, partitions...)
-		fullCommand = fmt.Sprintf("%s --partitions=\"%s\"", fullCommand, strings.Join(partitions, "\" --partitions=\""))
-	}
-	if _, exist := query["schema"]; exist {
-		schemaOnly = true
-		fullCommand += " --schema"
-	}
-	if _, exist := query["rbac"]; exist {
-		createRBAC = true
-		fullCommand += " --rbac"
-	}
-	if _, exist := api.getQueryParameter(query, "rbac-only"); exist {
-		rbacOnly = true
-		fullCommand += " --rbac-only"
-	}
-	if _, exist := query["configs"]; exist {
-		createConfigs = true
-		fullCommand += " --configs"
-	}
-	if _, exist := api.getQueryParameter(query, "configs-only"); exist {
-		configsOnly = true
-		fullCommand += " --configs-only"
-	}
-	if _, exist := api.getQueryParameter(query, "named-collections"); exist {
-		createNamedCollections = true
-		fullCommand += " --named-collections"
-	}
-	if _, exist := api.getQueryParameter(query, "named-collections-only"); exist {
-		namedCollectionsOnly = true
-		fullCommand += " --named-collections-only"
-	}
-
-	if _, exist := api.getQueryParameter(query, "skip-check-parts-columns"); exist {
-		checkPartsColumns = true
-		fullCommand += " --skip-check-parts-columns"
-	}
-
-	if skipProjectionsFromQuery, exist := api.getQueryParameter(query, "skip-projections"); exist {
-		skipProjections = append(skipProjections, skipProjectionsFromQuery)
-		fullCommand += " --skip-projections=" + strings.Join(skipProjections, ",")
-	}
-
-	if _, exist := query["resume"]; exist {
-		resume = true
-		fullCommand += " --resume"
-	}
-
-	embeddedOnClusterWorker := false
-	if _, exist := api.getQueryParameter(query, "embedded-on-cluster-worker"); exist {
-		embeddedOnClusterWorker = true
-		fullCommand += " --embedded-on-cluster-worker"
-	}
-	if dryRun {
-		fullCommand += " --dry-run"
-	}
-
-	if name, exist := query["name"]; exist {
-		backupName = utils.CleanBackupName(name[0])
-		fullCommand = fmt.Sprintf("%s %s", fullCommand, backupName)
-	}
+	fullCommand := api.parseCreateQuery(query, "create", false, dryRun, &opts)
+	partitionsToBackup := opts.partitionsToBackup
+	skipProjections := opts.skipProjections
+	backupName := opts.backupName
 
 	callback, err := parseCallback(query, cfg.General.CallbackURL, cfg.General.CallbackTimeoutDuration)
 	if err != nil {
@@ -1238,9 +1279,9 @@ func (api *APIServer) httpCreateHandler(w http.ResponseWriter, r *http.Request) 
 	if dryRun {
 		commandId, _ := status.Current.Start(fullCommand)
 		b := backup.NewBackuper(cfg)
-		b.EmbeddedOnClusterWorker = embeddedOnClusterWorker
+		b.EmbeddedOnClusterWorker = opts.embeddedOnClusterWorker
 		b.DryRun = true
-		err = b.CreateBackup(backupName, diffFromRemote, tablePattern, partitionsToBackup, schemaOnly, createRBAC, rbacOnly, createConfigs, configsOnly, createNamedCollections, namedCollectionsOnly, checkPartsColumns, skipProjections, resume, api.clickhouseBackupVersion, commandId)
+		err = b.CreateBackup(backupName, opts.diffFromRemote, opts.tablePattern, partitionsToBackup, opts.schemaOnly, opts.rbac, opts.rbacOnly, opts.configs, opts.configsOnly, opts.namedCollections, opts.namedCollectionsOnly, opts.skipCheckPartsColumns, skipProjections, opts.resume, api.clickhouseBackupVersion, commandId)
 		status.Current.SetResult(commandId, b.DryRunResult.JSONString())
 		status.Current.Stop(commandId, err)
 		api.sendDryRunReport(w, "create", b, err)
@@ -1251,8 +1292,8 @@ func (api *APIServer) httpCreateHandler(w http.ResponseWriter, r *http.Request) 
 	go func() {
 		err, _ := api.metrics.ExecuteWithMetrics("create", 0, func() error {
 			b := backup.NewBackuper(cfg)
-			b.EmbeddedOnClusterWorker = embeddedOnClusterWorker
-			return b.CreateBackup(backupName, diffFromRemote, tablePattern, partitionsToBackup, schemaOnly, createRBAC, rbacOnly, createConfigs, configsOnly, createNamedCollections, namedCollectionsOnly, checkPartsColumns, skipProjections, resume, api.clickhouseBackupVersion, commandId)
+			b.EmbeddedOnClusterWorker = opts.embeddedOnClusterWorker
+			return b.CreateBackup(backupName, opts.diffFromRemote, opts.tablePattern, partitionsToBackup, opts.schemaOnly, opts.rbac, opts.rbacOnly, opts.configs, opts.configsOnly, opts.namedCollections, opts.namedCollectionsOnly, opts.skipCheckPartsColumns, skipProjections, opts.resume, api.clickhouseBackupVersion, commandId)
 		})
 		if err != nil {
 			log.Error().Msgf("API /backup/create error: %v", err)
@@ -1291,105 +1332,17 @@ func (api *APIServer) httpCreateRemoteHandler(w http.ResponseWriter, r *http.Req
 	if err != nil {
 		return
 	}
-	tablePattern := ""
-	diffFrom := ""
-	diffFromRemote := ""
-	partitionsToBackup := make([]string, 0)
-	backupName := backup.NewBackupName()
-	schemaOnly := false
-	backupRBAC := false
-	rbacOnly := false
-	backupConfigs := false
-	configsOnly := false
-	backupNamedCollections := false
-	namedCollectionsOnly := false
-	skipCheckPartsColumns := false
-	skipProjections := make([]string, 0)
-	deleteSource := false
-	resume := false
-	streaming := false
-	fullCommand := "create_remote"
 	query := r.URL.Query()
 	operationId, _ := uuid.NewUUID()
-
-	if tp, exist := query["table"]; exist {
-		tablePattern = tp[0]
-		fullCommand = fmt.Sprintf("%s --tables=\"%s\"", fullCommand, tablePattern)
+	opts := createCommonOptions{
+		partitionsToBackup: make([]string, 0),
+		skipProjections:    make([]string, 0),
+		backupName:         backup.NewBackupName(),
 	}
-	if df, exist := api.getQueryParameter(query, "diff-from"); exist {
-		diffFrom = df
-		fullCommand = fmt.Sprintf("%s --diff-from=\"%s\"", fullCommand, diffFrom)
-	}
-	if baseBackup, exists := api.getQueryParameter(query, "diff-from-remote"); exists {
-		diffFromRemote = baseBackup
-		fullCommand = fmt.Sprintf("%s --diff-from-remote=\"%s\"", fullCommand, diffFromRemote)
-	}
-	if partitions, exist := query["partitions"]; exist {
-		partitionsToBackup = append(partitionsToBackup, partitions...)
-		fullCommand = fmt.Sprintf("%s --partitions=\"%s\"", fullCommand, strings.Join(partitions, "\" --partitions=\""))
-	}
-	if _, exist := query["schema"]; exist {
-		schemaOnly = true
-		fullCommand += " --schema"
-	}
-	if _, exist := query["rbac"]; exist {
-		backupRBAC = true
-		fullCommand += " --rbac"
-	}
-	if _, exist := api.getQueryParameter(query, "rbac-only"); exist {
-		rbacOnly = true
-		fullCommand += " --rbac-only"
-	}
-	if _, exist := query["configs"]; exist {
-		backupConfigs = true
-		fullCommand += " --configs"
-	}
-	if _, exist := api.getQueryParameter(query, "configs-only"); exist {
-		configsOnly = true
-		fullCommand += " --configs-only"
-	}
-	if _, exist := api.getQueryParameter(query, "named-collections"); exist {
-		backupNamedCollections = true
-		fullCommand += " --named-collections"
-	}
-	if _, exist := api.getQueryParameter(query, "named-collections-only"); exist {
-		namedCollectionsOnly = true
-		fullCommand += " --named-collections-only"
-	}
-
-	if _, exist := api.getQueryParameter(query, "skip-check-parts-columns"); exist {
-		skipCheckPartsColumns = true
-		fullCommand += " --skip-check-parts-columns"
-	}
-
-	if skipProjectionsFromQuery, exist := api.getQueryParameter(query, "skip-projections"); exist {
-		skipProjections = append(skipProjections, skipProjectionsFromQuery)
-		fullCommand += " --skip-projections=" + strings.Join(skipProjections, ",")
-	}
-	if _, exist := api.getQueryParameter(query, "delete-source"); exist {
-		deleteSource = true
-		fullCommand += " --delete-source"
-	}
-	if _, exist := query["resume"]; exist {
-		resume = true
-		fullCommand += " --resume"
-	}
-	if _, exist := query["streaming"]; exist {
-		streaming = true
-		fullCommand += " --streaming"
-	}
-	embeddedOnClusterWorker := false
-	if _, exist := api.getQueryParameter(query, "embedded-on-cluster-worker"); exist {
-		embeddedOnClusterWorker = true
-		fullCommand += " --embedded-on-cluster-worker"
-	}
-	if dryRun {
-		fullCommand += " --dry-run"
-	}
-	if name, exist := query["name"]; exist {
-		backupName = utils.CleanBackupName(name[0])
-		fullCommand = fmt.Sprintf("%s %s", fullCommand, backupName)
-	}
+	fullCommand := api.parseCreateQuery(query, "create_remote", true, dryRun, &opts)
+	partitionsToBackup := opts.partitionsToBackup
+	skipProjections := opts.skipProjections
+	backupName := opts.backupName
 
 	callback, err := parseCallback(query, cfg.General.CallbackURL, cfg.General.CallbackTimeoutDuration)
 	if err != nil {
@@ -1402,9 +1355,9 @@ func (api *APIServer) httpCreateRemoteHandler(w http.ResponseWriter, r *http.Req
 	if dryRun {
 		commandId, _ := status.Current.Start(fullCommand)
 		b := backup.NewBackuper(cfg)
-		b.EmbeddedOnClusterWorker = embeddedOnClusterWorker
+		b.EmbeddedOnClusterWorker = opts.embeddedOnClusterWorker
 		b.DryRun = true
-		err = b.CreateToRemote(backupName, deleteSource, diffFrom, diffFromRemote, tablePattern, partitionsToBackup, skipProjections, schemaOnly, backupRBAC, rbacOnly, backupConfigs, configsOnly, backupNamedCollections, namedCollectionsOnly, skipCheckPartsColumns, resume, streaming, api.clickhouseBackupVersion, commandId)
+		err = b.CreateToRemote(backupName, opts.deleteSource, opts.diffFrom, opts.diffFromRemote, opts.tablePattern, partitionsToBackup, skipProjections, opts.schemaOnly, opts.rbac, opts.rbacOnly, opts.configs, opts.configsOnly, opts.namedCollections, opts.namedCollectionsOnly, opts.skipCheckPartsColumns, opts.resume, opts.streaming, api.clickhouseBackupVersion, commandId)
 		status.Current.SetResult(commandId, b.DryRunResult.JSONString())
 		status.Current.Stop(commandId, err)
 		api.sendDryRunReport(w, "create_remote", b, err)
@@ -1415,8 +1368,8 @@ func (api *APIServer) httpCreateRemoteHandler(w http.ResponseWriter, r *http.Req
 	go func() {
 		err, _ := api.metrics.ExecuteWithMetrics("create_remote", 0, func() error {
 			b := backup.NewBackuper(cfg)
-			b.EmbeddedOnClusterWorker = embeddedOnClusterWorker
-			return b.CreateToRemote(backupName, deleteSource, diffFrom, diffFromRemote, tablePattern, partitionsToBackup, skipProjections, schemaOnly, backupRBAC, rbacOnly, backupConfigs, configsOnly, backupNamedCollections, namedCollectionsOnly, skipCheckPartsColumns, resume, streaming, api.clickhouseBackupVersion, commandId)
+			b.EmbeddedOnClusterWorker = opts.embeddedOnClusterWorker
+			return b.CreateToRemote(backupName, opts.deleteSource, opts.diffFrom, opts.diffFromRemote, opts.tablePattern, partitionsToBackup, skipProjections, opts.schemaOnly, opts.rbac, opts.rbacOnly, opts.configs, opts.configsOnly, opts.namedCollections, opts.namedCollectionsOnly, opts.skipCheckPartsColumns, opts.resume, opts.streaming, api.clickhouseBackupVersion, commandId)
 		})
 		if err != nil {
 			log.Error().Msgf("API /backup/create_remote error: %v", err)
