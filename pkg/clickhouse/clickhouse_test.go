@@ -291,6 +291,13 @@ func TestEnrichQueryWithOnCluster(t *testing.T) {
 			ExpectedQuery: "ATTACH WINDOW VIEW test.wv UUID '6b87827c-1111-2222-3333-444444444444' (`total` Decimal(38, 2), `w_start` DateTime) ENGINE = MergeTree ORDER BY total SETTINGS index_granularity = 8192 AS SELECT total FROM test.src",
 		},
 		{
+			Name:          "OnCluster provided, ENGINE=Alias table without column list, ClickHouse 26.12+",
+			Query:         "CREATE TABLE db.alias_t UUID '9083c81b-b5b0-4273-9202-5b8e7460a228' ENGINE = Alias('db', 'target')",
+			OnCluster:     "my_cluster",
+			Version:       26012000,
+			ExpectedQuery: "CREATE TABLE db.alias_t UUID '9083c81b-b5b0-4273-9202-5b8e7460a228' ON CLUSTER 'my_cluster'  ENGINE = Alias('db', 'target')",
+		},
+		{
 			Name:          "OnCluster provided, version >= 19000000, CREATE DICTIONARY",
 			Query:         "CREATE DICTIONARY test_dict (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(HOST 'localhost')) LAYOUT(HASHED())",
 			OnCluster:     "my_cluster",

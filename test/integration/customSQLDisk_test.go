@@ -264,8 +264,10 @@ XML
 	}
 	leftoverObjects := lsCustomSQLDiskObjects()
 	r.Empty(leftoverObjects, "expected no objects under clickhouse/custom_sql_disk/ after cleanup, got:\n%s", leftoverObjects)
-	// `status` is the bookkeeping file of the filesystem cache itself, not cached data
-	leftoverFiles, _ := env.DockerExecOut("clickhouse", "bash", "-c", "find /var/lib/clickhouse/disks/custom_sql_plain_s3 /var/lib/clickhouse/caches/custom_sql_cache -type f ! -name status 2>/dev/null || true")
+	// `status` is the bookkeeping file of the filesystem cache itself, not cached data,
+	// `.metadata/blobs_to_remove.log` is the journal of the 26.12+ persistent blob removal queue, it keeps removed entries
+	// until compaction, the blobs themselves are checked by lsCustomSQLDiskObjects above
+	leftoverFiles, _ := env.DockerExecOut("clickhouse", "bash", "-c", "find /var/lib/clickhouse/disks/custom_sql_plain_s3 /var/lib/clickhouse/caches/custom_sql_cache -type f ! -name status ! -name blobs_to_remove.log 2>/dev/null || true")
 	r.Empty(strings.TrimSpace(leftoverFiles), "expected no files under the custom disk metadata and cache directories after cleanup, got:\n%s", leftoverFiles)
 
 	env.DockerExecNoError(r, "clickhouse", "rm", "-f", "/etc/clickhouse-server/config.d/custom_sql_disk_test.xml")
