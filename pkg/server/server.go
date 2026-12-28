@@ -596,7 +596,7 @@ func (api *APIServer) actionsCleanHandler(row status.ActionRow, args []string, a
 	commandId, _ := status.Current.Start(row.Command)
 	err := api.newCliApp().Run(context.Background(), append([]string{"clickhouse-backup", "-c", api.configPath, "--command-id", strconv.FormatInt(int64(commandId), 10)}, args...))
 	if err != nil {
-		log.Error().Msgf("actions Clean error: %v", err)
+		err = fmt.Errorf("actions Clean error: %w", err)
 		status.Current.Stop(commandId, err)
 		return actionsResults, err
 	}
@@ -624,9 +624,8 @@ func (api *APIServer) actionsCleanLocalBrokenHandler(w http.ResponseWriter, row 
 		return actionsResults, err
 	}
 	b := backup.NewBackuper(cfg)
-	err = b.CleanLocalBroken(commandId)
-	if err != nil {
-		log.Error().Msgf("Clean local broken error: %v", err)
+	if err = b.CleanLocalBroken(commandId); err != nil {
+		err = fmt.Errorf("Clean local broken error: %w", err)
 		status.Current.Stop(commandId, err)
 		return actionsResults, err
 	}
@@ -654,9 +653,8 @@ func (api *APIServer) actionsCleanRemoteBrokenHandler(w http.ResponseWriter, row
 		return actionsResults, err
 	}
 	b := backup.NewBackuper(cfg)
-	err = b.CleanRemoteBroken(commandId, nil)
-	if err != nil {
-		log.Error().Msgf("Clean remote broken error: %v", err)
+	if err = b.CleanRemoteBroken(commandId, nil); err != nil {
+		err = fmt.Errorf("Clean remote broken error: %w", err)
 		status.Current.Stop(commandId, err)
 		return actionsResults, err
 	}
@@ -1613,7 +1611,7 @@ func (api *APIServer) httpCleanLocalBrokenHandler(w http.ResponseWriter, _ *http
 		return
 	}
 	commandId, _ := status.Current.Start("clean_local_broken")
-	defer status.Current.Stop(commandId, err)
+	defer func() { status.Current.Stop(commandId, err) }()
 
 	b := backup.NewBackuper(cfg)
 	err = b.CleanLocalBroken(commandId)
@@ -1641,7 +1639,7 @@ func (api *APIServer) httpCleanRemoteBrokenHandler(w http.ResponseWriter, _ *htt
 		return
 	}
 	commandId, _ := status.Current.Start("clean_remote_broken")
-	defer status.Current.Stop(commandId, err)
+	defer func() { status.Current.Stop(commandId, err) }()
 
 	b := backup.NewBackuper(cfg)
 	err = b.CleanRemoteBroken(commandId, nil)
@@ -3068,7 +3066,7 @@ func (api *APIServer) CreateIntegrationTables() error {
 func (api *APIServer) ReloadConfig(w http.ResponseWriter, command string) (*config.Config, error) {
 	cfg, err := config.LoadConfig(api.configPath)
 	if err != nil {
-		log.Error().Msgf("config.LoadConfig(%s) return error: %v", api.configPath, err)
+		err = fmt.Errorf("config.LoadConfig(%s) return error: %w", api.configPath, err)
 		if w != nil {
 			api.writeError(w, http.StatusInternalServerError, command, err)
 		}

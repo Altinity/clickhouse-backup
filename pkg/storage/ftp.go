@@ -184,9 +184,6 @@ func (f *FTP) WalkAbsolute(ctx context.Context, prefix string, recursive bool, p
 	defer f.returnConnectionToPool(ctx, "Walk", client)
 	walker := client.Walk(prefix)
 	for walker.Next() {
-		if err := walker.Err(); err != nil {
-			return errors.Wrap(err, "FTP WalkAbsolute walker.Err")
-		}
 		entry := walker.Stat()
 		if entry == nil {
 			continue
@@ -202,6 +199,14 @@ func (f *FTP) WalkAbsolute(ctx context.Context, prefix string, recursive bool, p
 		}); err != nil {
 			return errors.Wrap(err, "FTP WalkAbsolute process")
 		}
+	}
+	// Next() returns false when a directory LIST fails, so walker.Err() has to be checked after the loop
+	if err := walker.Err(); err != nil {
+		// proftpd return 550 error if prefix not exits
+		if strings.HasPrefix(err.Error(), "550") {
+			return nil
+		}
+		return errors.Wrap(err, "FTP WalkAbsolute walker.Err")
 	}
 	return nil
 }
