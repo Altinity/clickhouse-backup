@@ -8,10 +8,12 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -1294,11 +1296,7 @@ func (b *Backuper) remoteSubDirs(ctx context.Context, dir string) ([]string, err
 	if err != nil {
 		return nil, errors.Wrapf(err, "can't list %s", dir)
 	}
-	names := make([]string, 0, len(seen))
-	for name := range seen {
-		names = append(names, name)
-	}
-	sort.Strings(names)
+	names := slices.Sorted(maps.Keys(seen))
 	return names, nil
 }
 
@@ -1322,11 +1320,10 @@ func (b *Backuper) tableRowWithoutMetadata(t metadata.TableTitle) TableRow {
 // empty/zero.
 func (b *Backuper) tableRowFromMetadata(t metadata.TableTitle, tm *metadata.TableMetadata, listParts, listPartitions bool) TableRow {
 	tableName := fmt.Sprintf("%s.%s", t.Database, t.Table)
-	disks := []string{}
-	for disk := range tm.Size {
-		disks = append(disks, disk)
+	disks := slices.Sorted(maps.Keys(tm.Size))
+	if disks == nil {
+		disks = []string{}
 	}
-	sort.Strings(disks)
 	partCount := 0
 	for _, parts := range tm.Parts {
 		partCount += len(parts)
@@ -1401,11 +1398,7 @@ func partitionsFromMetadata(tm *metadata.TableMetadata) []PartitionRow {
 			counts[partitionId]++
 		}
 	}
-	ids := make([]string, 0, len(counts))
-	for id := range counts {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
+	ids := slices.Sorted(maps.Keys(counts))
 	rows := make([]PartitionRow, 0, len(ids))
 	for _, id := range ids {
 		rows = append(rows, PartitionRow{PartitionID: id, Parts: counts[id]})

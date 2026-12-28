@@ -328,20 +328,7 @@ func ignoreStaleDetachedParts(partName string, detachedEntries map[string]common
 }
 
 func IsPartInPartition(partName string, partitionsBackupMap common.EmptyMap) bool {
-	partitionId := strings.Split(partName, "_")[0]
-	if _, exists := partitionsBackupMap[partitionId]; exists {
-		return true
-	}
-	for pattern := range partitionsBackupMap {
-		if matched, err := filepath.Match(pattern, partitionId); err == nil && matched {
-			return true
-		} else if err != nil {
-			log.Warn().Msgf("error filepath.Match(%s, %s) error: %v", pattern, partitionId, err)
-			log.Debug().Msgf("%s not found in %s, file will filtered", partitionId, partitionsBackupMap)
-			return false
-		}
-	}
-	return false
+	return matchPartition(strings.Split(partName, "_")[0], partitionsBackupMap)
 }
 
 func IsFileInPartition(disk, fileName string, partitionsBackupMap common.EmptyMap) bool {
@@ -356,15 +343,20 @@ func IsFileInPartition(disk, fileName string, partitionsBackupMap common.EmptyMa
 		}
 		fileName = decodedFileName
 	}
-	if _, exists := partitionsBackupMap[fileName]; exists {
+	return matchPartition(fileName, partitionsBackupMap)
+}
+
+// matchPartition reports key as an exact partition name or via a wildcard pattern from the map
+func matchPartition(key string, partitionsBackupMap common.EmptyMap) bool {
+	if _, exists := partitionsBackupMap[key]; exists {
 		return true
 	}
 	for pattern := range partitionsBackupMap {
-		if matched, err := filepath.Match(pattern, fileName); err == nil && matched {
+		if matched, err := filepath.Match(pattern, key); err == nil && matched {
 			return true
 		} else if err != nil {
-			log.Warn().Msgf("error filepath.Match(%s, %s) error: %v", pattern, fileName, err)
-			log.Debug().Msgf("%s not found in %s, file will filtered", fileName, partitionsBackupMap)
+			log.Warn().Msgf("error filepath.Match(%s, %s) error: %v", pattern, key, err)
+			log.Debug().Msgf("%s not found in %s, file will filtered", key, partitionsBackupMap)
 			return false
 		}
 	}

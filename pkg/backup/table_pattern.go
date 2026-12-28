@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -711,12 +712,7 @@ func parseTablePatternForDownload(tables []metadata.TableTitle, tablePattern str
 }
 
 func IsInformationSchema(database string) bool {
-	for _, skipDatabase := range []string{"INFORMATION_SCHEMA", "information_schema", "_temporary_and_external_tables"} {
-		if database == skipDatabase {
-			return true
-		}
-	}
-	return false
+	return slices.Contains([]string{"INFORMATION_SCHEMA", "information_schema", "_temporary_and_external_tables"}, database)
 }
 
 func ShallSkipDatabase(cfg *config.Config, targetDB, tablePattern string) bool {

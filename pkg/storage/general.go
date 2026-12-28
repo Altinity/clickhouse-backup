@@ -686,7 +686,7 @@ func (bd *BackupDestination) DownloadCompressedStream(ctx context.Context, remot
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return 0, errors.Wrap(ctxErr, "DownloadCompressedStream before moveExtractedIntoPlace")
 	}
-	if moveErr := moveExtractedIntoPlace(extractRoot, localPath); moveErr != nil {
+	if moveErr := mergeDirIntoPlace(extractRoot, localPath); moveErr != nil {
 		return 0, errors.Wrap(moveErr, "DownloadCompressedStream moveExtractedIntoPlace")
 	}
 	return downloadedBytes, nil
@@ -695,25 +695,6 @@ func (bd *BackupDestination) DownloadCompressedStream(ctx context.Context, remot
 // ExtractTempDirPrefix is the name prefix of the temporary directory DownloadCompressedStream extracts into,
 // a killed download (SIGKILL, OOM) leaves it behind, Backuper removes such leftovers before a download starts
 const ExtractTempDirPrefix = ".tmp_extract_"
-
-// moveExtractedIntoPlace merges every entry of extractRoot into localPath. It never replaces an existing
-// directory: with upload_by_part=false one part directory can span several archives which are extracted
-// concurrently into the same localPath. A directory missing in localPath is moved with one atomic rename,
-// an existing one is merged file by file, an existing file is replaced atomically by rename.
-// A failure in the middle leaves already moved files in place, they are complete files of this archive,
-// the archive is not marked as downloaded in the resumable state and a retry merges it again.
-func moveExtractedIntoPlace(extractRoot, localPath string) error {
-	entries, err := os.ReadDir(extractRoot)
-	if err != nil {
-		return errors.Wrapf(err, "can't read %s", extractRoot)
-	}
-	for _, entry := range entries {
-		if err = mergeIntoPlace(filepath.Join(extractRoot, entry.Name()), filepath.Join(localPath, entry.Name())); err != nil {
-			return err
-		}
-	}
-	return nil
-}
 
 func mergeIntoPlace(src, dst string) error {
 	srcInfo, err := os.Lstat(src)
@@ -744,6 +725,12 @@ func mergeIntoPlace(src, dst string) error {
 	return nil
 }
 
+// mergeDirIntoPlace merges every entry of src into dst. It never replaces an existing
+// directory: with upload_by_part=false one part directory can span several archives which are extracted
+// concurrently into the same localPath. A directory missing in dst is moved with one atomic rename,
+// an existing one is merged file by file, an existing file is replaced atomically by rename.
+// A failure in the middle leaves already moved files in place, they are complete files of this archive,
+// the archive is not marked as downloaded in the resumable state and a retry merges it again.
 func mergeDirIntoPlace(src, dst string) error {
 	entries, err := os.ReadDir(src)
 	if err != nil {

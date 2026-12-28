@@ -689,52 +689,35 @@ func (b *Backuper) validateUploadParams(ctx context.Context, backupName string, 
 	return nil
 }
 
-func (b *Backuper) uploadConfigData(ctx context.Context, backupName string) (uint64, error) {
+// uploadRelatedBackupDir uploads the <subName> directory of a backup: as a directory tree when
+// compression_format=none, as a single <subName>.<archive> file otherwise. globPattern is the
+// file matcher relative to the local directory.
+func (b *Backuper) uploadRelatedBackupDir(ctx context.Context, backupName, subName, globPattern string) (uint64, error) {
 	backupPath := b.DefaultDataPath
-	configBackupPath := path.Join(backupPath, "backup", backupName, "configs")
+	relatedBackupPath := path.Join(backupPath, "backup", backupName, subName)
 	if b.isEmbedded && b.cfg.ClickHouse.EmbeddedBackupDisk != "" {
 		backupPath = b.EmbeddedBackupDataPath
-		configBackupPath = path.Join(backupPath, backupName, "configs")
+		relatedBackupPath = path.Join(backupPath, backupName, subName)
 	}
-	configFilesGlobPattern := path.Join(configBackupPath, "**/*.*")
+	filesGlobPattern := path.Join(relatedBackupPath, globPattern)
 	if b.cfg.GetCompressionFormat() == "none" {
-		remoteConfigsDir := path.Join(backupName, "configs")
-		return b.uploadBackupRelatedDir(ctx, configBackupPath, configFilesGlobPattern, remoteConfigsDir)
+		remoteDir := path.Join(backupName, subName)
+		return b.uploadBackupRelatedDir(ctx, relatedBackupPath, filesGlobPattern, remoteDir)
 	}
-	remoteConfigsArchive := path.Join(backupName, fmt.Sprintf("configs.%s", b.cfg.GetArchiveExtension()))
-	return b.uploadBackupRelatedDir(ctx, configBackupPath, configFilesGlobPattern, remoteConfigsArchive)
+	remoteArchive := path.Join(backupName, fmt.Sprintf("%s.%s", subName, b.cfg.GetArchiveExtension()))
+	return b.uploadBackupRelatedDir(ctx, relatedBackupPath, filesGlobPattern, remoteArchive)
+}
+
+func (b *Backuper) uploadConfigData(ctx context.Context, backupName string) (uint64, error) {
+	return b.uploadRelatedBackupDir(ctx, backupName, "configs", "**/*.*")
 }
 
 func (b *Backuper) uploadRBACData(ctx context.Context, backupName string) (uint64, error) {
-	backupPath := b.DefaultDataPath
-	rbacBackupPath := path.Join(backupPath, "backup", backupName, "access")
-	if b.isEmbedded && b.cfg.ClickHouse.EmbeddedBackupDisk != "" {
-		backupPath = b.EmbeddedBackupDataPath
-		rbacBackupPath = path.Join(backupPath, backupName, "access")
-	}
-	accessFilesGlobPattern := path.Join(rbacBackupPath, "*.*")
-	if b.cfg.GetCompressionFormat() == "none" {
-		remoteRBACDir := path.Join(backupName, "access")
-		return b.uploadBackupRelatedDir(ctx, rbacBackupPath, accessFilesGlobPattern, remoteRBACDir)
-	}
-	remoteRBACArchive := path.Join(backupName, fmt.Sprintf("access.%s", b.cfg.GetArchiveExtension()))
-	return b.uploadBackupRelatedDir(ctx, rbacBackupPath, accessFilesGlobPattern, remoteRBACArchive)
+	return b.uploadRelatedBackupDir(ctx, backupName, "access", "*.*")
 }
 
 func (b *Backuper) uploadNamedCollections(ctx context.Context, backupName string) (uint64, error) {
-	backupPath := b.DefaultDataPath
-	namedCollectionsBackupPath := path.Join(backupPath, "backup", backupName, "named_collections")
-	if b.isEmbedded && b.cfg.ClickHouse.EmbeddedBackupDisk != "" {
-		backupPath = b.EmbeddedBackupDataPath
-		namedCollectionsBackupPath = path.Join(backupPath, backupName, "named_collections")
-	}
-	namedCollectionsGlobPattern := path.Join(namedCollectionsBackupPath, "*.*")
-	if b.cfg.GetCompressionFormat() == "none" {
-		remoteNamedCollectionsDir := path.Join(backupName, "named_collections")
-		return b.uploadBackupRelatedDir(ctx, namedCollectionsBackupPath, namedCollectionsGlobPattern, remoteNamedCollectionsDir)
-	}
-	remoteNamedCollectionsArchive := path.Join(backupName, fmt.Sprintf("named_collections.%s", b.cfg.GetArchiveExtension()))
-	return b.uploadBackupRelatedDir(ctx, namedCollectionsBackupPath, namedCollectionsGlobPattern, remoteNamedCollectionsArchive)
+	return b.uploadRelatedBackupDir(ctx, backupName, "named_collections", "*.*")
 }
 
 // uploadCompressedStream is a variable to let tests count uploads without a real compression setup.

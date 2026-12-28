@@ -8,12 +8,13 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -674,11 +675,7 @@ func customDiskNames(ctx context.Context, ch *clickhouse.ClickHouse, t clickhous
 	for _, p := range partDisks {
 		names[p.DiskName] = true
 	}
-	diskNames := make([]string, 0, len(names))
-	for name := range names {
-		diskNames = append(diskNames, name)
-	}
-	sort.Strings(diskNames)
+	diskNames := slices.Sorted(maps.Keys(names))
 	return diskNames
 }
 

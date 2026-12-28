@@ -658,7 +658,7 @@ func (s *S3) deleteKey(ctx context.Context, key string) error {
 		for _, id := range identifiers {
 			params.VersionId = id.VersionId
 			if _, err := s.client.DeleteObject(ctx, params); err != nil {
-				return errors.Wrapf(err, "deleteKey, deleting object bucket: %s key: %s version: %v", s.Config.Bucket, key, params.VersionId)
+				return errors.Wrapf(err, "deleteKey, deleting object bucket: %s key: %s version: %v", s.Config.Bucket, key, aws.ToString(params.VersionId))
 			}
 		}
 		// Either we drained all versions+markers, or there was nothing to delete.
@@ -666,7 +666,7 @@ func (s *S3) deleteKey(ctx context.Context, key string) error {
 		return nil
 	}
 	if _, err := s.client.DeleteObject(ctx, params); err != nil {
-		return errors.Wrapf(err, "deleteKey, deleting object bucket: %s key: %s version: %v", s.Config.Bucket, key, params.VersionId)
+		return errors.Wrapf(err, "deleteKey, deleting object bucket: %s key: %s version: %v", s.Config.Bucket, key, aws.ToString(params.VersionId))
 	}
 	return nil
 }
@@ -1023,7 +1023,7 @@ func (s *S3) StatFileAbsolute(ctx context.Context, key string) (RemoteFile, erro
 		}
 		return nil, errors.Wrap(err, "S3 StatFileAbsolute HeadObject")
 	}
-	return &s3File{*head.ContentLength, *head.LastModified, string(head.StorageClass), key}, nil
+	return &s3File{*head.ContentLength, *head.LastModified, key}, nil
 }
 
 func (s *S3) Walk(ctx context.Context, s3Path string, recursive bool, process func(ctx context.Context, r RemoteFile) error) error {
@@ -1046,7 +1046,6 @@ func (s *S3) WalkAbsolute(ctx context.Context, prefix string, recursive bool, pr
 				s3Files <- &s3File{
 					*c.Size,
 					*c.LastModified,
-					string(c.StorageClass),
 					strings.TrimPrefix(*c.Key, prefix),
 				}
 			}
@@ -1319,7 +1318,6 @@ func (s *S3) enrichHeadParams(headParams *s3.HeadObjectInput) {
 type s3File struct {
 	size         int64
 	lastModified time.Time
-	storageClass string
 	name         string
 }
 
@@ -1333,8 +1331,4 @@ func (f *s3File) Name() string {
 
 func (f *s3File) LastModified() time.Time {
 	return f.lastModified
-}
-
-func (f *s3File) StorageClass() string {
-	return f.storageClass
 }
