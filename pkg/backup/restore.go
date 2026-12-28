@@ -1432,31 +1432,9 @@ func (b *Backuper) restoreNamedCollections(backupName string) error {
 				continue
 			}
 
-			re := regexp.MustCompile(`(?i)CREATE\s+NAMED\s+COLLECTION\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(]+)`)
-			matches := re.FindStringSubmatch(sqlQuery)
-			if len(matches) < 2 {
-				return errors.Errorf("could not extract collection name from: %s, %s skipping", jsonlFile, sqlQuery)
+			if err := b.restoreNamedCollectionSQL(ctx, sqlQuery, jsonlFile, " skipping", "Restored SQL named collection from jsonl: %s"); err != nil {
+				return err
 			}
-			collectionName := matches[1]
-
-			// Drop existing collection first
-			dropQuery := fmt.Sprintf("DROP NAMED COLLECTION IF EXISTS %s", collectionName)
-			if b.cfg.General.RestoreSchemaOnCluster != "" {
-				dropQuery += fmt.Sprintf(" ON CLUSTER '%s'", b.cfg.General.RestoreSchemaOnCluster)
-			}
-			if err := b.ch.QueryContext(ctx, dropQuery); err != nil {
-				return errors.Wrapf(err, "failed to drop named collection %s", collectionName)
-			}
-
-			// Create new collection
-			if b.cfg.General.RestoreSchemaOnCluster != "" {
-				sqlQuery = strings.Replace(sqlQuery, " AS ", fmt.Sprintf(" ON CLUSTER '%s' AS ", b.cfg.General.RestoreSchemaOnCluster), 1)
-			}
-			if err := b.ch.QueryContext(ctx, sqlQuery); err != nil {
-				return errors.Wrapf(err, "failed to create named collection %s", collectionName)
-			}
-
-			log.Info().Msgf("Restored SQL named collection from jsonl: %s", collectionName)
 			if readErr == io.EOF {
 				break
 			}
@@ -1491,35 +1469,41 @@ func (b *Backuper) restoreNamedCollections(backupName string) error {
 			continue
 		}
 
-		// Extract collection name from CREATE NAMED COLLECTION statement
-		// Expected format: CREATE NAMED COLLECTION [IF NOT EXISTS] name [ON CLUSTER cluster_name] AS ...
-		re := regexp.MustCompile(`(?i)CREATE\s+NAMED\s+COLLECTION\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(]+)`)
-		matches := re.FindStringSubmatch(sqlQuery)
-		if len(matches) < 2 {
-			return errors.Errorf("could not extract collection name from: %s, %s", sqlFile, sqlQuery)
+		if err := b.restoreNamedCollectionSQL(ctx, sqlQuery, sqlFile, "", "Restored SQL named collection: %s"); err != nil {
+			return err
 		}
-		collectionName := matches[1]
-
-		// Drop existing collection first
-		dropQuery := fmt.Sprintf("DROP NAMED COLLECTION IF EXISTS %s", collectionName)
-		if b.cfg.General.RestoreSchemaOnCluster != "" {
-			dropQuery += fmt.Sprintf(" ON CLUSTER '%s'", b.cfg.General.RestoreSchemaOnCluster)
-		}
-		if err := b.ch.QueryContext(ctx, dropQuery); err != nil {
-			return errors.Wrapf(err, "failed to drop named collection %s", collectionName)
-		}
-
-		// Create new collection
-		if b.cfg.General.RestoreSchemaOnCluster != "" {
-			sqlQuery = strings.Replace(sqlQuery, " AS ", fmt.Sprintf(" ON CLUSTER '%s' AS ", b.cfg.General.RestoreSchemaOnCluster), 1)
-		}
-		if err := b.ch.QueryContext(ctx, sqlQuery); err != nil {
-			return errors.Wrapf(err, "failed to create named collection %s", collectionName)
-		}
-
-		log.Info().Msgf("Restored SQL named collection: %s", collectionName)
 	}
 
+	return nil
+}
+
+// restoreNamedCollectionSQL extracts the collection name from a CREATE NAMED COLLECTION
+// query, drops the existing collection, recreates it and logs the restored name.
+// source names the file the query came from; extractErrSuffix and logMessage keep the
+// wording of the two callers.
+func (b *Backuper) restoreNamedCollectionSQL(ctx context.Context, sqlQuery, source, extractErrSuffix, logMessage string) error {
+	re := regexp.MustCompile(`(?i)CREATE\s+NAMED\s+COLLECTION\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(]+)`)
+	matches := re.FindStringSubmatch(sqlQuery)
+	if len(matches) < 2 {
+		return errors.Errorf("could not extract collection name from: %s, %s"+extractErrSuffix, source, sqlQuery)
+	}
+	collectionName := matches[1]
+	// Drop existing collection first
+	dropQuery := fmt.Sprintf("DROP NAMED COLLECTION IF EXISTS %s", collectionName)
+	if b.cfg.General.RestoreSchemaOnCluster != "" {
+		dropQuery += fmt.Sprintf(" ON CLUSTER '%s'", b.cfg.General.RestoreSchemaOnCluster)
+	}
+	if err := b.ch.QueryContext(ctx, dropQuery); err != nil {
+		return errors.Wrapf(err, "failed to drop named collection %s", collectionName)
+	}
+	// Create new collection
+	if b.cfg.General.RestoreSchemaOnCluster != "" {
+		sqlQuery = strings.Replace(sqlQuery, " AS ", fmt.Sprintf(" ON CLUSTER '%s' AS ", b.cfg.General.RestoreSchemaOnCluster), 1)
+	}
+	if err := b.ch.QueryContext(ctx, sqlQuery); err != nil {
+		return errors.Wrapf(err, "failed to create named collection %s", collectionName)
+	}
+	log.Info().Msgf(logMessage, collectionName)
 	return nil
 }
 
