@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
-	"encoding/binary"
 	"fmt"
 	"net/url"
 	"os"
@@ -1001,15 +1000,4 @@ func (b *Backuper) prepareDatabaseEnginesMap(databases []metadata.DatabasesMeta)
 		databaseEngines[database.Name] = engine
 	}
 	return databaseEngines
-}
-
-func (b *Backuper) calculateChecksum(disk *clickhouse.Disk, partName string) (uint64, error) {
-	checksumsFilePath := path.Join(disk.Path, partName, "checksums.txt")
-	content, err := os.ReadFile(checksumsFilePath)
-	if err != nil {
-		return 0, errors.Wrapf(err, "could not read %s", checksumsFilePath)
-	}
-
-	hash := sha256.Sum256(content)
-	return binary.LittleEndian.Uint64(hash[:8]), nil
 }

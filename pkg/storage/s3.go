@@ -1334,7 +1334,3 @@ func (f *s3File) Name() string {
 func (f *s3File) LastModified() time.Time {
 	return f.lastModified
 }
-
-func (f *s3File) StorageClass() string {
-	return f.storageClass
-}
