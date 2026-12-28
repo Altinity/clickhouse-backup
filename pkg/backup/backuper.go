@@ -482,9 +482,9 @@ func hasClickHouseDiskMarker(diskPath string) bool {
 	return false
 }
 
-// embeddedRestoreBackupS3Settings returns the S3/GCS settings shared by embedded BACKUP and RESTORE
+// embeddedRestoreBackupSharedSettings returns the S3/GCS settings shared by embedded BACKUP and RESTORE
 // for the given server version.
-func (b *Backuper) embeddedRestoreBackupS3Settings(version int) []string {
+func (b *Backuper) embeddedRestoreBackupSharedSettings(version int) []string {
 	settings := make([]string, 0)
 	if (b.cfg.General.RemoteStorage == "s3" || b.cfg.General.RemoteStorage == "gcs") && version >= 23007000 {
 		settings = append(settings, "allow_s3_native_copy=1")
@@ -503,7 +503,7 @@ func (b *Backuper) embeddedRestoreBackupS3Settings(version int) []string {
 
 // getEmbeddedRestoreSettings - different with getEmbeddedBackupSettings, cause https://github.com/ClickHouse/ClickHouse/issues/69053
 func (b *Backuper) getEmbeddedRestoreSettings(version int) []string {
-	settings := b.embeddedRestoreBackupS3Settings(version)
+	settings := b.embeddedRestoreBackupSharedSettings(version)
 	// embedded RESTORE moves data inside ClickHouse, so our io.Reader throttle can't apply.
 	// Pass download_max_bytes_per_second as the server-side max_backup_bandwidth query setting via the
 	// RESTORE ... SETTINGS clause (see getEmbeddedBackupSettings for why not `SET`).
@@ -516,7 +516,7 @@ func (b *Backuper) getEmbeddedRestoreSettings(version int) []string {
 }
 
 func (b *Backuper) getEmbeddedBackupSettings(version int) []string {
-	settings := b.embeddedRestoreBackupS3Settings(version)
+	settings := b.embeddedRestoreBackupSharedSettings(version)
 	if b.cfg.General.RemoteStorage == "azblob" && version >= 24005000 && b.cfg.ClickHouse.EmbeddedBackupDisk == "" {
 		settings = append(settings, "allow_azure_native_copy=1")
 	}

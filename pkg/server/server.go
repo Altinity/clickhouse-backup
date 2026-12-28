@@ -1137,11 +1137,11 @@ type createCommonOptions struct {
 	partitionsToBackup      []string
 	backupName              string
 	schemaOnly              bool
-	rbac                    bool
+	createRBAC              bool
 	rbacOnly                bool
-	configs                 bool
+	createConfigs           bool
 	configsOnly             bool
-	namedCollections        bool
+	createNamedCollections  bool
 	namedCollectionsOnly    bool
 	skipCheckPartsColumns   bool
 	skipProjections         []string
@@ -1181,7 +1181,7 @@ func (api *APIServer) parseCreateQuery(query url.Values, fullCommand string, rem
 		fullCommand += " --schema"
 	}
 	if _, exist := query["rbac"]; exist {
-		opts.rbac = true
+		opts.createRBAC = true
 		fullCommand += " --rbac"
 	}
 	if _, exist := api.getQueryParameter(query, "rbac-only"); exist {
@@ -1189,7 +1189,7 @@ func (api *APIServer) parseCreateQuery(query url.Values, fullCommand string, rem
 		fullCommand += " --rbac-only"
 	}
 	if _, exist := query["configs"]; exist {
-		opts.configs = true
+		opts.createConfigs = true
 		fullCommand += " --configs"
 	}
 	if _, exist := api.getQueryParameter(query, "configs-only"); exist {
@@ -1197,7 +1197,7 @@ func (api *APIServer) parseCreateQuery(query url.Values, fullCommand string, rem
 		fullCommand += " --configs-only"
 	}
 	if _, exist := api.getQueryParameter(query, "named-collections"); exist {
-		opts.namedCollections = true
+		opts.createNamedCollections = true
 		fullCommand += " --named-collections"
 	}
 	if _, exist := api.getQueryParameter(query, "named-collections-only"); exist {
@@ -1281,7 +1281,7 @@ func (api *APIServer) httpCreateHandler(w http.ResponseWriter, r *http.Request) 
 		b := backup.NewBackuper(cfg)
 		b.EmbeddedOnClusterWorker = opts.embeddedOnClusterWorker
 		b.DryRun = true
-		err = b.CreateBackup(backupName, opts.diffFromRemote, opts.tablePattern, partitionsToBackup, opts.schemaOnly, opts.rbac, opts.rbacOnly, opts.configs, opts.configsOnly, opts.namedCollections, opts.namedCollectionsOnly, opts.skipCheckPartsColumns, skipProjections, opts.resume, api.clickhouseBackupVersion, commandId)
+		err = b.CreateBackup(backupName, opts.diffFromRemote, opts.tablePattern, partitionsToBackup, opts.schemaOnly, opts.createRBAC, opts.rbacOnly, opts.createConfigs, opts.configsOnly, opts.createNamedCollections, opts.namedCollectionsOnly, opts.skipCheckPartsColumns, skipProjections, opts.resume, api.clickhouseBackupVersion, commandId)
 		status.Current.SetResult(commandId, b.DryRunResult.JSONString())
 		status.Current.Stop(commandId, err)
 		api.sendDryRunReport(w, "create", b, err)
@@ -1293,7 +1293,7 @@ func (api *APIServer) httpCreateHandler(w http.ResponseWriter, r *http.Request) 
 		err, _ := api.metrics.ExecuteWithMetrics("create", 0, func() error {
 			b := backup.NewBackuper(cfg)
 			b.EmbeddedOnClusterWorker = opts.embeddedOnClusterWorker
-			return b.CreateBackup(backupName, opts.diffFromRemote, opts.tablePattern, partitionsToBackup, opts.schemaOnly, opts.rbac, opts.rbacOnly, opts.configs, opts.configsOnly, opts.namedCollections, opts.namedCollectionsOnly, opts.skipCheckPartsColumns, skipProjections, opts.resume, api.clickhouseBackupVersion, commandId)
+			return b.CreateBackup(backupName, opts.diffFromRemote, opts.tablePattern, partitionsToBackup, opts.schemaOnly, opts.createRBAC, opts.rbacOnly, opts.createConfigs, opts.configsOnly, opts.createNamedCollections, opts.namedCollectionsOnly, opts.skipCheckPartsColumns, skipProjections, opts.resume, api.clickhouseBackupVersion, commandId)
 		})
 		if err != nil {
 			log.Error().Msgf("API /backup/create error: %v", err)
@@ -1357,7 +1357,7 @@ func (api *APIServer) httpCreateRemoteHandler(w http.ResponseWriter, r *http.Req
 		b := backup.NewBackuper(cfg)
 		b.EmbeddedOnClusterWorker = opts.embeddedOnClusterWorker
 		b.DryRun = true
-		err = b.CreateToRemote(backupName, opts.deleteSource, opts.diffFrom, opts.diffFromRemote, opts.tablePattern, partitionsToBackup, skipProjections, opts.schemaOnly, opts.rbac, opts.rbacOnly, opts.configs, opts.configsOnly, opts.namedCollections, opts.namedCollectionsOnly, opts.skipCheckPartsColumns, opts.resume, opts.streaming, api.clickhouseBackupVersion, commandId)
+		err = b.CreateToRemote(backupName, opts.deleteSource, opts.diffFrom, opts.diffFromRemote, opts.tablePattern, partitionsToBackup, skipProjections, opts.schemaOnly, opts.createRBAC, opts.rbacOnly, opts.createConfigs, opts.configsOnly, opts.createNamedCollections, opts.namedCollectionsOnly, opts.skipCheckPartsColumns, opts.resume, opts.streaming, api.clickhouseBackupVersion, commandId)
 		status.Current.SetResult(commandId, b.DryRunResult.JSONString())
 		status.Current.Stop(commandId, err)
 		api.sendDryRunReport(w, "create_remote", b, err)
@@ -1369,7 +1369,7 @@ func (api *APIServer) httpCreateRemoteHandler(w http.ResponseWriter, r *http.Req
 		err, _ := api.metrics.ExecuteWithMetrics("create_remote", 0, func() error {
 			b := backup.NewBackuper(cfg)
 			b.EmbeddedOnClusterWorker = opts.embeddedOnClusterWorker
-			return b.CreateToRemote(backupName, opts.deleteSource, opts.diffFrom, opts.diffFromRemote, opts.tablePattern, partitionsToBackup, skipProjections, opts.schemaOnly, opts.rbac, opts.rbacOnly, opts.configs, opts.configsOnly, opts.namedCollections, opts.namedCollectionsOnly, opts.skipCheckPartsColumns, opts.resume, opts.streaming, api.clickhouseBackupVersion, commandId)
+			return b.CreateToRemote(backupName, opts.deleteSource, opts.diffFrom, opts.diffFromRemote, opts.tablePattern, partitionsToBackup, skipProjections, opts.schemaOnly, opts.createRBAC, opts.rbacOnly, opts.createConfigs, opts.configsOnly, opts.createNamedCollections, opts.namedCollectionsOnly, opts.skipCheckPartsColumns, opts.resume, opts.streaming, api.clickhouseBackupVersion, commandId)
 		})
 		if err != nil {
 			log.Error().Msgf("API /backup/create_remote error: %v", err)
@@ -1999,11 +1999,11 @@ type restoreCommonOptions struct {
 	dataOnly                 bool
 	dropExists               bool
 	ignoreDependencies       bool
-	rbac                     bool
+	restoreRBAC              bool
 	rbacOnly                 bool
-	configs                  bool
+	restoreConfigs           bool
 	configsOnly              bool
-	namedCollections         bool
+	restoreNamedCollections  bool
 	namedCollectionsOnly     bool
 	skipProjections          []string
 	resume                   bool
@@ -2087,7 +2087,7 @@ func (api *APIServer) parseRestoreCommonQuery(w http.ResponseWriter, query url.V
 		fullCommand += " --ignore-dependencies"
 	}
 	if _, exist := query["rbac"]; exist {
-		opts.rbac = true
+		opts.restoreRBAC = true
 		fullCommand += " --rbac"
 	}
 	if _, exist := api.getQueryParameter(query, "rbac-only"); exist {
@@ -2095,7 +2095,7 @@ func (api *APIServer) parseRestoreCommonQuery(w http.ResponseWriter, query url.V
 		fullCommand += " --rbac-only"
 	}
 	if _, exist := query["configs"]; exist {
-		opts.configs = true
+		opts.restoreConfigs = true
 		fullCommand += " --configs"
 	}
 	if _, exist := api.getQueryParameter(query, "configs-only"); exist {
@@ -2103,7 +2103,7 @@ func (api *APIServer) parseRestoreCommonQuery(w http.ResponseWriter, query url.V
 		fullCommand += " --configs-only"
 	}
 	if _, exist := api.getQueryParameter(query, "named-collections"); exist {
-		opts.namedCollections = true
+		opts.restoreNamedCollections = true
 		fullCommand += " --named-collections"
 	}
 	if _, exist := api.getQueryParameter(query, "named-collections-only"); exist {
@@ -2225,7 +2225,7 @@ func (api *APIServer) httpRestoreHandler(w http.ResponseWriter, r *http.Request)
 		b.EmbeddedOnClusterWorker = opts.embeddedOnClusterWorker
 		b.SkipKafkaKeeperHold = opts.skipKafkaKeeperHold
 		b.DryRun = true
-		err = b.Restore(name, opts.tablePattern, opts.databaseMappingToRestore, opts.tableMappingToRestore, opts.partitionsToBackup, opts.skipProjections, opts.schemaOnly, opts.dataOnly, opts.dropExists, opts.ignoreDependencies, opts.rbac, opts.rbacOnly, opts.configs, opts.configsOnly, opts.namedCollections, opts.namedCollectionsOnly, opts.resume, opts.restoreSchemaAsAttach, opts.replicatedCopyToDetached, opts.skipEmptyTables, api.clickhouseBackupVersion, commandId)
+		err = b.Restore(name, opts.tablePattern, opts.databaseMappingToRestore, opts.tableMappingToRestore, opts.partitionsToBackup, opts.skipProjections, opts.schemaOnly, opts.dataOnly, opts.dropExists, opts.ignoreDependencies, opts.restoreRBAC, opts.rbacOnly, opts.restoreConfigs, opts.configsOnly, opts.restoreNamedCollections, opts.namedCollectionsOnly, opts.resume, opts.restoreSchemaAsAttach, opts.replicatedCopyToDetached, opts.skipEmptyTables, api.clickhouseBackupVersion, commandId)
 		status.Current.SetResult(commandId, b.DryRunResult.JSONString())
 		status.Current.Stop(commandId, err)
 		api.sendDryRunReport(w, "restore", b, err)
@@ -2238,7 +2238,7 @@ func (api *APIServer) httpRestoreHandler(w http.ResponseWriter, r *http.Request)
 			b := backup.NewBackuper(cfg)
 			b.EmbeddedOnClusterWorker = opts.embeddedOnClusterWorker
 			b.SkipKafkaKeeperHold = opts.skipKafkaKeeperHold
-			return b.Restore(name, opts.tablePattern, opts.databaseMappingToRestore, opts.tableMappingToRestore, opts.partitionsToBackup, opts.skipProjections, opts.schemaOnly, opts.dataOnly, opts.dropExists, opts.ignoreDependencies, opts.rbac, opts.rbacOnly, opts.configs, opts.configsOnly, opts.namedCollections, opts.namedCollectionsOnly, opts.resume, opts.restoreSchemaAsAttach, opts.replicatedCopyToDetached, opts.skipEmptyTables, api.clickhouseBackupVersion, commandId)
+			return b.Restore(name, opts.tablePattern, opts.databaseMappingToRestore, opts.tableMappingToRestore, opts.partitionsToBackup, opts.skipProjections, opts.schemaOnly, opts.dataOnly, opts.dropExists, opts.ignoreDependencies, opts.restoreRBAC, opts.rbacOnly, opts.restoreConfigs, opts.configsOnly, opts.restoreNamedCollections, opts.namedCollectionsOnly, opts.resume, opts.restoreSchemaAsAttach, opts.replicatedCopyToDetached, opts.skipEmptyTables, api.clickhouseBackupVersion, commandId)
 		})
 		if metricsErr := api.UpdateBackupMetrics(context.Background(), true); metricsErr != nil {
 			log.Error().Stack().Err(metricsErr).Msgf("UpdateBackupMetrics return error")
@@ -2337,7 +2337,7 @@ func (api *APIServer) httpRestoreRemoteHandler(w http.ResponseWriter, r *http.Re
 		b.SkipKafkaKeeperHold = opts.skipKafkaKeeperHold
 		b.DryRun = true
 		b.DiskLimit = diskLimit
-		err = b.RestoreFromRemote(name, opts.tablePattern, opts.databaseMappingToRestore, opts.tableMappingToRestore, opts.partitionsToBackup, opts.skipProjections, opts.schemaOnly, opts.dataOnly, opts.dropExists, opts.ignoreDependencies, opts.rbac, opts.rbacOnly, opts.configs, opts.configsOnly, opts.namedCollections, opts.namedCollectionsOnly, opts.resume, opts.restoreSchemaAsAttach, opts.replicatedCopyToDetached, opts.skipEmptyTables, hardlinkExistsFiles, streaming, api.clickhouseBackupVersion, commandId)
+		err = b.RestoreFromRemote(name, opts.tablePattern, opts.databaseMappingToRestore, opts.tableMappingToRestore, opts.partitionsToBackup, opts.skipProjections, opts.schemaOnly, opts.dataOnly, opts.dropExists, opts.ignoreDependencies, opts.restoreRBAC, opts.rbacOnly, opts.restoreConfigs, opts.configsOnly, opts.restoreNamedCollections, opts.namedCollectionsOnly, opts.resume, opts.restoreSchemaAsAttach, opts.replicatedCopyToDetached, opts.skipEmptyTables, hardlinkExistsFiles, streaming, api.clickhouseBackupVersion, commandId)
 		status.Current.SetResult(commandId, b.DryRunResult.JSONString())
 		status.Current.Stop(commandId, err)
 		api.sendDryRunReport(w, "restore_remote", b, err)
@@ -2351,7 +2351,7 @@ func (api *APIServer) httpRestoreRemoteHandler(w http.ResponseWriter, r *http.Re
 			b.EmbeddedOnClusterWorker = opts.embeddedOnClusterWorker
 			b.SkipKafkaKeeperHold = opts.skipKafkaKeeperHold
 			b.DiskLimit = diskLimit
-			return b.RestoreFromRemote(name, opts.tablePattern, opts.databaseMappingToRestore, opts.tableMappingToRestore, opts.partitionsToBackup, opts.skipProjections, opts.schemaOnly, opts.dataOnly, opts.dropExists, opts.ignoreDependencies, opts.rbac, opts.rbacOnly, opts.configs, opts.configsOnly, opts.namedCollections, opts.namedCollectionsOnly, opts.resume, opts.restoreSchemaAsAttach, opts.replicatedCopyToDetached, opts.skipEmptyTables, hardlinkExistsFiles, streaming, api.clickhouseBackupVersion, commandId)
+			return b.RestoreFromRemote(name, opts.tablePattern, opts.databaseMappingToRestore, opts.tableMappingToRestore, opts.partitionsToBackup, opts.skipProjections, opts.schemaOnly, opts.dataOnly, opts.dropExists, opts.ignoreDependencies, opts.restoreRBAC, opts.rbacOnly, opts.restoreConfigs, opts.configsOnly, opts.restoreNamedCollections, opts.namedCollectionsOnly, opts.resume, opts.restoreSchemaAsAttach, opts.replicatedCopyToDetached, opts.skipEmptyTables, hardlinkExistsFiles, streaming, api.clickhouseBackupVersion, commandId)
 		})
 		if metricsErr := api.UpdateBackupMetrics(context.Background(), true); metricsErr != nil {
 			log.Error().Stack().Err(metricsErr).Msgf("UpdateBackupMetrics return error")
