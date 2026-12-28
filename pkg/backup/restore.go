@@ -1880,22 +1880,34 @@ func (b *Backuper) restoreSchemaEmbedded(ctx context.Context, backupName string,
 
 // createMappedDatabasesForEmbedded - RESTORE ... AS doesn't create mapped target database which is absent in backup,
 // create it like restoreSchemaRegular does, https://github.com/Altinity/clickhouse-backup/issues/1658
+// ensureDatabaseCreated creates the database of schema once, with the engine recorded in the
+// backup when the server supports it, and remembers it in isDatabaseCreated.
+func (b *Backuper) ensureDatabaseCreated(isDatabaseCreated common.EmptyMap, schema *metadata.TableMetadata, databaseEnginesForRestore map[string]string, version int) error {
+	if _, isCreated := isDatabaseCreated[schema.Database]; isCreated {
+		return nil
+	}
+	var createDbErr error
+	if version > 20008000 && databaseEnginesForRestore[schema.Database] != "" {
+		createDbErr = b.ch.CreateDatabaseWithEngine(schema.Database, databaseEnginesForRestore[schema.Database], b.cfg.General.RestoreSchemaOnCluster, version)
+	} else {
+		createDbErr = b.ch.CreateDatabase(schema.Database, b.cfg.General.RestoreSchemaOnCluster)
+	}
+	if createDbErr != nil {
+		return errors.Wrapf(createDbErr, "can't create database '%s'", schema.Database)
+	}
+	isDatabaseCreated[schema.Database] = struct{}{}
+	return nil
+}
+
 func (b *Backuper) createMappedDatabasesForEmbedded(tablesForRestore ListOfTables, databaseEnginesForRestore map[string]string, version int) error {
 	isDatabaseCreated := common.EmptyMap{}
 	for _, schema := range tablesForRestore {
-		if _, isCreated := isDatabaseCreated[schema.Database]; isCreated || schema.OriginalDatabase == "" || schema.OriginalDatabase == schema.Database {
+		if schema.OriginalDatabase == "" || schema.OriginalDatabase == schema.Database {
 			continue
 		}
-		var createDbErr error
-		if version > 20008000 && databaseEnginesForRestore[schema.Database] != "" {
-			createDbErr = b.ch.CreateDatabaseWithEngine(schema.Database, databaseEnginesForRestore[schema.Database], b.cfg.General.RestoreSchemaOnCluster, version)
-		} else {
-			createDbErr = b.ch.CreateDatabase(schema.Database, b.cfg.General.RestoreSchemaOnCluster)
+		if err := b.ensureDatabaseCreated(isDatabaseCreated, schema, databaseEnginesForRestore, version); err != nil {
+			return err
 		}
-		if createDbErr != nil {
-			return errors.Wrapf(createDbErr, "can't create database '%s'", schema.Database)
-		}
-		isDatabaseCreated[schema.Database] = struct{}{}
 	}
 	return nil
 }
@@ -2131,17 +2143,8 @@ func (b *Backuper) restoreSchemaRegular(ctx context.Context, tablesForRestore Li
 	for restoreRetries < totalRetries {
 		var notRestoredTables ListOfTables
 		for _, schema := range tablesForRestore {
-			if _, isCreated := isDatabaseCreated[schema.Database]; !isCreated {
-				var createDbErr error
-				if version > 20008000 && databaseEnginesForRestore[schema.Database] != "" {
-					createDbErr = b.ch.CreateDatabaseWithEngine(schema.Database, databaseEnginesForRestore[schema.Database], b.cfg.General.RestoreSchemaOnCluster, version)
-				} else {
-					createDbErr = b.ch.CreateDatabase(schema.Database, b.cfg.General.RestoreSchemaOnCluster)
-				}
-				if createDbErr != nil {
-					return errors.Wrapf(createDbErr, "can't create database '%s'", schema.Database)
-				}
-				isDatabaseCreated[schema.Database] = struct{}{}
+			if err := b.ensureDatabaseCreated(isDatabaseCreated, schema, databaseEnginesForRestore, version); err != nil {
+				return err
 			}
 			//materialized and window views should restore via ATTACH
 			b.replaceCreateToAttachForView(schema)
