@@ -1204,8 +1204,8 @@ func (api *APIServer) parseCreateQuery(query url.Values, fullCommand string, rem
 		opts.namedCollectionsOnly = true
 		fullCommand += " --named-collections-only"
 	}
-	if _, exist := api.getQueryParameter(query, "skip-check-parts-columns"); exist {
-		opts.skipCheckPartsColumns = true
+	_, opts.skipCheckPartsColumns = api.getQueryParameter(query, "skip-check-parts-columns")
+	if opts.skipCheckPartsColumns {
 		fullCommand += " --skip-check-parts-columns"
 	}
 	if skipProjectionsFromQuery, exist := api.getQueryParameter(query, "skip-projections"); exist {
@@ -1260,8 +1260,6 @@ func (api *APIServer) httpCreateHandler(w http.ResponseWriter, r *http.Request) 
 		partitionsToBackup: make([]string, 0),
 		skipProjections:    make([]string, 0),
 		backupName:         backup.NewBackupName(),
-		// the create API has always forwarded the query flag value as skipCheckPartsColumns
-		skipCheckPartsColumns: true,
 	}
 	fullCommand := api.parseCreateQuery(query, "create", false, dryRun, &opts)
 	partitionsToBackup := opts.partitionsToBackup
