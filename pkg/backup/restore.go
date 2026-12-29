@@ -2594,6 +2594,24 @@ func (b *Backuper) RestoreData(ctx context.Context, backupName string, backupMet
 		if err != nil && !os.IsNotExist(err) {
 			return errors.Wrap(err, "getTableListByPatternLocal for filtered tables")
 		}
+		// filteredTables already carry restore-database-mapping / restore-table-mapping,
+		// while getTableListByPatternLocal returns backup-side names: rewrite the
+		// partition keys the same way getTablesForRestoreLocal does, otherwise
+		// restoreEmbedded never finds a PARTITIONS entry for a mapped table.
+		if err == nil {
+			if len(b.cfg.General.RestoreDatabaseMapping) > 0 {
+				partitionsNameList, err = changePartitionsToAdjustDatabaseMapping(partitionsNameList, b.cfg.General.RestoreDatabaseMapping)
+				if err != nil {
+					return errors.Wrap(err, "changePartitionsToAdjustDatabaseMapping")
+				}
+			}
+			if len(b.cfg.General.RestoreTableMapping) > 0 {
+				partitionsNameList, err = changePartitionsToAdjustTableMapping(partitionsNameList, b.cfg.General.RestoreTableMapping)
+				if err != nil {
+					return errors.Wrap(err, "changePartitionsToAdjustTableMapping")
+				}
+			}
+		}
 	} else {
 		tablesForRestore, partitionsNameList, err = b.getTableListByPatternLocal(ctx, metadataPath, tablePattern, false, partitions)
 		if err != nil {

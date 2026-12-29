@@ -567,7 +567,11 @@ func changePartitionsToAdjustDatabaseMapping(partitionsNames map[metadata.TableT
 func changePartitionsToAdjustTableMapping(partitionsNames map[metadata.TableTitle][]string, tableMapping map[string]string) (map[metadata.TableTitle][]string, error) {
 	adjustedPartitionsNames := map[metadata.TableTitle][]string{}
 	for tableTitle, partitions := range partitionsNames {
-		if targetTable, isMapped := tableMapping[tableTitle.Table]; isMapped {
+		_, targetDatabase, targetTable, isMapped := lookupTableMapping(tableMapping, tableTitle.Database, tableTitle.Table)
+		if isMapped {
+			if targetDatabase != "" {
+				tableTitle.Database = targetDatabase
+			}
 			tableTitle.Table = targetTable
 		}
 		adjustedPartitionsNames[tableTitle] = partitions

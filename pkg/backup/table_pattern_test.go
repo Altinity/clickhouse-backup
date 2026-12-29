@@ -124,6 +124,70 @@ func TestChangeTableQueryToAdjustTableMappingPreservesOrigin(t *testing.T) {
 	assert.Equal(t, "synth_events", tables[0].OriginalTable, "OriginalTable must hold the backup-side name")
 }
 
+// TestChangePartitionsToAdjustTableMapping covers database-qualified
+// --restore-table-mapping rules: the partition key must be rewritten with the
+// same lookup (full db.table first, then table only) and a qualified target
+// must rewrite the database, not embed "db.table" in the table name, so that
+// filterTablesWithoutPartitions matches the mapped tables.
+func TestChangePartitionsToAdjustTableMapping(t *testing.T) {
+	cases := []struct {
+		name     string
+		input    map[metadata.TableTitle][]string
+		mapping  map[string]string
+		expected map[metadata.TableTitle][]string
+	}{
+		{
+			name:     "qualified key, qualified target",
+			input:    map[metadata.TableTitle][]string{{Database: "db1", Table: "t1"}: {"p1"}},
+			mapping:  map[string]string{"db1.t1": "db2.t2"},
+			expected: map[metadata.TableTitle][]string{{Database: "db2", Table: "t2"}: {"p1"}},
+		},
+		{
+			name:     "qualified key, unqualified target",
+			input:    map[metadata.TableTitle][]string{{Database: "db1", Table: "t1"}: {"p1"}},
+			mapping:  map[string]string{"db1.t1": "t2"},
+			expected: map[metadata.TableTitle][]string{{Database: "db1", Table: "t2"}: {"p1"}},
+		},
+		{
+			name:     "unqualified key, qualified target",
+			input:    map[metadata.TableTitle][]string{{Database: "db1", Table: "t1"}: {"p1"}},
+			mapping:  map[string]string{"t1": "db2.t2"},
+			expected: map[metadata.TableTitle][]string{{Database: "db2", Table: "t2"}: {"p1"}},
+		},
+		{
+			name:     "unqualified key, unqualified target",
+			input:    map[metadata.TableTitle][]string{{Database: "db1", Table: "t1"}: {"p1"}},
+			mapping:  map[string]string{"t1": "t2"},
+			expected: map[metadata.TableTitle][]string{{Database: "db1", Table: "t2"}: {"p1"}},
+		},
+		{
+			name:     "qualified key does not match other database",
+			input:    map[metadata.TableTitle][]string{{Database: "db3", Table: "t1"}: {"p1"}},
+			mapping:  map[string]string{"db1.t1": "db2.t2"},
+			expected: map[metadata.TableTitle][]string{{Database: "db3", Table: "t1"}: {"p1"}},
+		},
+		{
+			name:     "unmapped table unchanged",
+			input:    map[metadata.TableTitle][]string{{Database: "db1", Table: "other"}: {"p1"}},
+			mapping:  map[string]string{"db1.t1": "db2.t2"},
+			expected: map[metadata.TableTitle][]string{{Database: "db1", Table: "other"}: {"p1"}},
+		},
+		{
+			name:     "empty mapping unchanged",
+			input:    map[metadata.TableTitle][]string{{Database: "db1", Table: "t1"}: {"p1"}},
+			mapping:  nil,
+			expected: map[metadata.TableTitle][]string{{Database: "db1", Table: "t1"}: {"p1"}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := changePartitionsToAdjustTableMapping(tc.input, tc.mapping)
+			assert.NoError(t, err)
+			assert.Equal(t, tc.expected, got)
+		})
+	}
+}
+
 // TestEmbeddedRestoreObjectSQL is the core of the code:605 fix: embedded RESTORE must address
 // the object by its original (backup-side) name and rename it to the target with AS.
 func TestEmbeddedRestoreObjectSQL(t *testing.T) {
