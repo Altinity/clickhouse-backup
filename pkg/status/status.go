@@ -415,7 +415,10 @@ func (status *AsyncStatus) Cancel(command string, err error) (string, error) {
 		return "", err
 	}
 	if status.commands[commandId].Status != InProgressStatus {
-		log.Warn().Msgf("found `%s` with status=%s", command, status.commands[commandId].Status)
+		status.Unlock()
+		err = errors.Errorf("command `%s` is not in progress", command)
+		log.Warn().Err(err).Send()
+		return "", err
 	}
 	if status.commands[commandId].Ctx != nil {
 		status.commands[commandId].Cancel()
@@ -457,17 +460,17 @@ func (status *AsyncStatus) CancelAll(cancelMsg string) []string {
 	canceled := make([]string, 0, len(status.commands))
 	dones := make([]chan struct{}, 0, len(status.commands))
 	for commandId := range status.commands {
-		wasInProgress := status.commands[commandId].Status == InProgressStatus
+		if status.commands[commandId].Status != InProgressStatus {
+			continue
+		}
 		if status.commands[commandId].Ctx != nil {
 			status.commands[commandId].Cancel()
 			status.commands[commandId].Ctx = nil
 			status.commands[commandId].Cancel = nil
 		}
-		if wasInProgress {
-			canceled = append(canceled, status.commands[commandId].Command)
-			if status.commands[commandId].Done != nil {
-				dones = append(dones, status.commands[commandId].Done)
-			}
+		canceled = append(canceled, status.commands[commandId].Command)
+		if status.commands[commandId].Done != nil {
+			dones = append(dones, status.commands[commandId].Done)
 		}
 		status.commands[commandId].Status = CancelStatus
 		status.commands[commandId].Error = cancelMsg
