@@ -191,8 +191,8 @@ github.com/go-openapi/testify/v2 v2.8.0 h1:19QDx5b57p8KjO2E4sgs/woL4Akp+FGLRlVm2
 github.com/go-openapi/testify/v2 v2.8.0/go.mod h1:4gUN8jC+RqOE2qjW/vDmfyTvl5BCht4qL7oca0odrak=
 github.com/go-zookeeper/zk v1.0.4 h1:DPzxraQx7OrPyXq2phlGlNSIyWEsAox0RJmjTseMV6I=
 github.com/go-zookeeper/zk v1.0.4/go.mod h1:nOB03cncLtlp4t+UAkGSV+9beXP/akpekBwL+UX1Qcw=
-github.com/gocarina/gocsv v0.0.0-20261219210347-8a613ccddcce h1:i3mc2Tz+voNNcsNFxQ9bju1PPSskCeLA5BgJ3bp0aoY=
-github.com/gocarina/gocsv v0.0.0-20261219210347-8a613ccddcce/go.mod h1:5YoVOkjYAQumqlV356Hj3xeYh4BdZuLE0/nRkf2NKkI=
+github.com/gocarina/gocsv v1.0.1 h1:a+qmrAR1PAs4/0Iai9sH7iDlLv7T72jeRTCEjgqVINc=
+github.com/gocarina/gocsv v1.0.1/go.mod h1:AMZDQg4+mWEj2urcQ+AsgIRFQRCe4QUbcvYnWJyvYx0=
 github.com/goccy/go-json v0.12.0 h1:pD+oWouAiz4yruwXIt/iT+lOMeyhr1aTtxzaMP/RgVI=
 github.com/goccy/go-json v0.12.0/go.mod h1:3NdmfEkZlB7YI5UFw/qdFKq8XN1aiWR0YyRPWZNQltY=
 github.com/golang-jwt/jwt/v5 v5.2.3/go.mod h1:pqrtFR0X4osieyHYxtmOUWsAWrfe1Q5UVIyoH402zdk=

@@ -22,7 +22,7 @@ require (
 	github.com/go-faster/city v1.0.1
 	github.com/go-faster/errors v0.8.0
 	github.com/go-zookeeper/zk v1.0.4
-	github.com/gocarina/gocsv v0.0.0-20261219210347-8a613ccddcce
+	github.com/gocarina/gocsv v1.0.1
 	github.com/google/shlex v0.0.0-20191202100458-e7afc7fbc510
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/mux v1.8.1
