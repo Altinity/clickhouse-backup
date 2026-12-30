@@ -81,6 +81,50 @@ func TestCancelAllWaitsForAllGoroutines(t *testing.T) {
 		"CancelAll returned after only %s, expected to block ≥ %s", cancelElapsed, stopDelay2)
 }
 
+// TestCancelAllPreservesFinishedRows verifies that CancelAll only cancels
+// commands still in progress: previously completed (success or error) rows
+// must keep their status, error and finish timestamp, e.g. when POST /restart
+// or server Stop calls CancelAll.
+func TestCancelAllPreservesFinishedRows(t *testing.T) {
+	r := require.New(t)
+	s := &AsyncStatus{}
+
+	successId, _ := s.Start("upload done_backup")
+	s.Stop(successId, nil)
+	errorId, _ := s.Start("download broken_backup")
+	s.Stop(errorId, stderrors.New("download failed"))
+
+	runningId, runningCtx := s.Start("upload running_backup")
+	go func() {
+		<-runningCtx.Done()
+		s.Stop(runningId, runningCtx.Err())
+	}()
+
+	before := s.GetStatus(false, "", 0)
+	r.Len(before, 3)
+	r.Equal(SuccessStatus, before[0].Status)
+	r.Equal(ErrorStatus, before[1].Status)
+	r.Equal("download failed", before[1].Error)
+
+	canceled := s.CancelAll("canceled via API /restart")
+	r.Equal([]string{"upload running_backup"}, canceled)
+
+	after := s.GetStatus(false, "", 0)
+	r.Len(after, 3)
+	r.Equal(before[0], after[0], "success row must be untouched by CancelAll")
+	r.Equal(before[1], after[1], "error row must be untouched by CancelAll")
+	r.Equal(CancelStatus, after[2].Status)
+	r.Equal("canceled via API /restart", after[2].Error)
+	r.NotEmpty(after[2].Finish)
+
+	// Calling CancelAll again when no commands are in progress must return empty
+	// and leave all terminal rows (including previously canceled ones) untouched.
+	canceledAgain := s.CancelAll("second restart")
+	r.Empty(canceledAgain)
+	afterSecond := s.GetStatus(false, "", 0)
+	r.Equal(after, afterSecond)
+}
+
 // TestCancelTimeout verifies the CancelWaitTimeout safety net: if a worker
 // goroutine never calls Stop (e.g. stuck on IO with no ctx awareness),
 // Cancel must still return after the configured timeout.
