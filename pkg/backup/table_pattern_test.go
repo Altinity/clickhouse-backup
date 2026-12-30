@@ -54,6 +54,32 @@ func TestSkipTablesByEngine(t *testing.T) {
 	assert.Empty(t, partitionNames, "partition names of skipped tables must be removed")
 }
 
+// TestSkipTablesByEngineWholeName checks that an engine name in SkipTableEngines doesn't match longer engine names,
+// `create` compares the whole name in GetTables, upload, download and restore must do the same.
+func TestSkipTablesByEngineWholeName(t *testing.T) {
+	testCases := []struct {
+		skip     string
+		engine   string
+		expected bool
+	}{
+		{"Merge", "MergeTree ORDER BY id", false},
+		{"Merge", "MergeTree() ORDER BY id", false},
+		{"Merge", "Merge('db', '^t')", true},
+		{"merge", "Merge('db', '^t')", true},
+		{"S3", "S3Queue('http://minio:9000/bucket/*', 'CSV')", false},
+		{"S3", "S3('http://minio:9000/bucket/*', 'CSV')", true},
+		{"MergeTree", "MergeTree ORDER BY id", true},
+		{"MergeTree", "MergeTree\nORDER BY id", true},
+		{"Memory", "Memory", true},
+	}
+	for _, tc := range testCases {
+		b := &Backuper{cfg: &config.Config{}}
+		b.cfg.ClickHouse.SkipTableEngines = []string{tc.skip}
+		table := metadata.TableMetadata{Database: "db", Table: "t", Query: "CREATE TABLE db.t (`id` UInt64) ENGINE = " + tc.engine}
+		assert.Equal(t, tc.expected, b.shouldSkipByTableEngine(table), "skip %s, engine %s", tc.skip, tc.engine)
+	}
+}
+
 // TestAddTableToListIfNotExistsOrEnrichQueryAndParts covers the O(1) index-based dedup/enrich:
 // the .sql file (carrying Query) and the .json file (carrying Parts) of the same embedded table
 // must merge into a single entry, non-empty fields must never be overwritten, and the tableIndex
