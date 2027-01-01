@@ -120,6 +120,7 @@ func splitAndParsePartition(partition string) []interface{} {
 var PartitionByRE = regexp.MustCompile(`(?mi)\s*PARTITION BY\s*(.+)`)
 var SettingsRE = regexp.MustCompile(`(?mi)\s*SETTINGS.*`)
 var OrderByRE = regexp.MustCompile(`(?mi)\s*ORDER BY.*`)
+var PrimaryKeyRE = regexp.MustCompile(`(?mi)\s+PRIMARY KEY\b.*`)
 var FunctionsRE = regexp.MustCompile(`(?i)\w+\(`)
 var StringsRE = regexp.MustCompile(`(?i)'[^']+'`)
 var SpecialCharsRE = regexp.MustCompile(`(?i)[)(*+\-/\\,]+`)
@@ -151,6 +152,7 @@ func extractPartitionComponents(partitionExpr string) []string {
 func extractPartitionByFieldNames(s string) []struct {
 	Name string `ch:"name"`
 } {
+	s = PrimaryKeyRE.ReplaceAllString(s, "")
 	s = SettingsRE.ReplaceAllString(s, "")
 	s = OrderByRE.ReplaceAllString(s, "")
 	s = FunctionsRE.ReplaceAllString(s, "")
@@ -196,13 +198,14 @@ func GetPartitionIdAndName(ctx context.Context, ch *clickhouse.ClickHouse, datab
 	return getPartitionIdWithTempTable(ctx, ch, database, table, createQuery, partition, partitionByMatches)
 }
 
-// ExtractPartitionByExpr returns PARTITION BY expression from CREATE TABLE query without trailing ORDER BY / SETTINGS, empty string if not found
+// ExtractPartitionByExpr returns PARTITION BY expression from CREATE TABLE query without trailing PRIMARY KEY / ORDER BY / SETTINGS, empty string if not found
 func ExtractPartitionByExpr(createQuery string) string {
 	partitionByMatches := PartitionByRE.FindStringSubmatch(createQuery)
 	if len(partitionByMatches) < 2 {
 		return ""
 	}
 	s := partitionByMatches[1]
+	s = PrimaryKeyRE.ReplaceAllString(s, "")
 	s = SettingsRE.ReplaceAllString(s, "")
 	s = OrderByRE.ReplaceAllString(s, "")
 	return strings.TrimSpace(s)
