@@ -103,12 +103,15 @@ func splitAndParsePartition(partition string) []interface{} {
 	values := splitUnquoted(partition, false)
 	parsedValues := make([]interface{}, len(values))
 	for i, v := range values {
-		if len(v) >= 2 && strings.HasPrefix(v, "'") && strings.HasSuffix(v, "'") {
+		quoted := len(v) >= 2 && strings.HasPrefix(v, "'") && strings.HasSuffix(v, "'")
+		if quoted {
 			v = v[1 : len(v)-1]
 		}
-		if intVal, err := strconv.ParseInt(v, 10, 64); err == nil {
+		// a quoted value becomes a number only when the number has the same text, '007', '1.10' and '1e5' are other
+		// values of a String field than 7, 1.1 and 100000
+		if intVal, err := strconv.ParseInt(v, 10, 64); err == nil && (!quoted || strconv.FormatInt(intVal, 10) == v) {
 			parsedValues[i] = intVal
-		} else if floatVal, err := strconv.ParseFloat(v, 64); err == nil {
+		} else if floatVal, err := strconv.ParseFloat(v, 64); err == nil && !quoted {
 			parsedValues[i] = floatVal
 		} else {
 			parsedValues[i] = v
