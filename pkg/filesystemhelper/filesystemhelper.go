@@ -47,10 +47,12 @@ func Chown(fPath string, ch *clickhouse.ClickHouse, disks []clickhouse.Disk, rec
 	chownLock.Lock()
 	if uid == nil {
 		if dataPath, err = ch.GetDefaultPath(disks); err != nil {
+			chownLock.Unlock()
 			return errors.Wrap(err, "Chown GetDefaultPath")
 		}
 		info, err := os.Stat(dataPath)
 		if err != nil {
+			chownLock.Unlock()
 			return errors.Wrap(err, "Chown os.Stat")
 		}
 		stat := info.Sys().(*syscall.Stat_t)
