@@ -1,6 +1,8 @@
 package server
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -39,4 +41,10 @@ func TestActionsConfigFlag(t *testing.T) {
 	r.False(hasActionsConfigFlag([]string{"create", "--configs-only", "b"}))
 	r.False(hasActionsConfigFlag([]string{"restore", "-c-backup"}))
 	r.False(hasActionsConfigFlag([]string{"watch", "--watch-interval", "1h"}))
+}
+
+func TestActionsErrorStatus(t *testing.T) {
+	r := require.New(t)
+	r.Equal(http.StatusBadRequest, actionsErrorStatus(fmt.Errorf("actions Clean error: %w", config.ErrInvalidEnvOverride)))
+	r.Equal(http.StatusInternalServerError, actionsErrorStatus(errors.New("other")))
 }

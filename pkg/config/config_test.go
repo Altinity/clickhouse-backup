@@ -3,8 +3,10 @@ package config
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,6 +15,7 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/urfave/cli/v3"
+	"k8s.io/client-go/kubernetes"
 )
 
 func TestMaskSensitiveEnvValue(t *testing.T) {
@@ -232,7 +235,7 @@ func TestDisableEnvironmentOverride(t *testing.T) {
 
 	// --env overrides config file values by default
 	writeConfig(false)
-	cfg = GetConfigFromCli(newCliContext("S3_BUCKET=from-cli"))
+	cfg = getConfigFromCli(t, newCliContext("S3_BUCKET=from-cli"))
 	if cfg.S3.Bucket != "from-cli" {
 		t.Fatalf("expected --env override %q, got %q", "from-cli", cfg.S3.Bucket)
 	}
@@ -243,7 +246,7 @@ func TestDisableEnvironmentOverride(t *testing.T) {
 		t.Fatalf("can't unset S3_BUCKET: %v", err)
 	}
 	writeConfig(true)
-	cfg = GetConfigFromCli(newCliContext("S3_BUCKET=from-cli"))
+	cfg = getConfigFromCli(t, newCliContext("S3_BUCKET=from-cli"))
 	if cfg.S3.Bucket != "from-file" {
 		t.Fatalf("expected config file value %q, got %q", "from-file", cfg.S3.Bucket)
 	}
@@ -284,7 +287,7 @@ func TestGetConfigFromCliKeepsEnvOverride(t *testing.T) {
 
 	resetEnv()
 	writeConfig(false)
-	assertOverridden(GetConfigFromCli(ctx), "GetConfigFromCli")
+	assertOverridden(getConfigFromCli(t, ctx), "GetConfigFromCli")
 	for i := 0; i < 2; i++ {
 		cfg, err := LoadConfig(GetConfigPath(ctx))
 		if err != nil {
@@ -295,7 +298,7 @@ func TestGetConfigFromCliKeepsEnvOverride(t *testing.T) {
 
 	// commands re-entered from the API server restore the environment, their --env shall not leak into the server process
 	resetEnv()
-	cfg := GetConfigFromCli(parseTestFlags(t, append([]string{"--config", configPath, "--command-id", "5"}, envArgs...)...))
+	cfg := getConfigFromCli(t, parseTestFlags(t, append([]string{"--config", configPath, "--command-id", "5"}, envArgs...)...))
 	assertOverridden(cfg, "re-entered GetConfigFromCli")
 	for _, name := range []string{"REMOTE_STORAGE", "BACKUPS_TO_KEEP_REMOTE"} {
 		if _, present := os.LookupEnv(name); present {
@@ -309,13 +312,87 @@ func TestGetConfigFromCliKeepsEnvOverride(t *testing.T) {
 	// disable_environment_override: true ignores --env and doesn't touch the process environment
 	resetEnv()
 	writeConfig(true)
-	cfg = GetConfigFromCli(ctx)
+	cfg = getConfigFromCli(t, ctx)
 	if cfg.General.RemoteStorage != "s3" || cfg.General.BackupsToKeepRemote != 3 || cfg.S3.Bucket != "from-file" {
 		t.Fatalf("expected config file values with disable_environment_override, got remote_storage=%q backups_to_keep_remote=%d s3->bucket=%q", cfg.General.RemoteStorage, cfg.General.BackupsToKeepRemote, cfg.S3.Bucket)
 	}
 	if _, present := os.LookupEnv("REMOTE_STORAGE"); present {
 		t.Fatal("--env leaked into the process environment while disable_environment_override is enabled")
 	}
+}
+
+// TestGetConfigFromCliLoadError - wrong --env and unavailable kubernetes secrets return an error and don't keep --env in the
+// process environment, also for api->backup_actions_skip_commands, which are re-entered from the API server with --command-id=-1
+func TestGetConfigFromCliLoadError(t *testing.T) {
+	stubK8sFactory(t, func(context.Context) (kubernetes.Interface, string, error) {
+		return nil, "", errors.New("connection refused")
+	})
+	for _, tc := range []struct {
+		name, yaml, env string
+		want            error
+	}{
+		{"invalid env", "general:\n  remote_storage: none\n", "S3_CONCURRENCY=abc", ErrInvalidEnvOverride},
+		{"unavailable secret in config", "s3:\n  secret_key: kubernetes/name/key\n", "S3_CONCURRENCY=5", errKubernetesSecretUnavailable},
+		{"unavailable secret in env", "general:\n  remote_storage: none\n", "S3_SECRET_KEY=kubernetes/name/key", errKubernetesSecretUnavailable},
+	} {
+		configPath := filepath.Join(t.TempDir(), "config.yml")
+		if err := os.WriteFile(configPath, []byte(tc.yaml), 0600); err != nil {
+			t.Fatalf("can't write config file: %v", err)
+		}
+		for _, commandId := range []string{"5", "-1"} {
+			t.Setenv("S3_BUCKET", "ambient")
+			_, err := GetConfigFromCli(parseTestFlags(t, "--config", configPath, "--command-id", commandId, "--env", "S3_BUCKET=from-cli", "--env", tc.env))
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("%s, command-id %s: expected %v, got %v", tc.name, commandId, tc.want, err)
+			}
+			if got := os.Getenv("S3_BUCKET"); got != "ambient" {
+				t.Fatalf("%s, command-id %s: expected ambient S3_BUCKET restored, got %q", tc.name, commandId, got)
+			}
+		}
+		if err := PrintConfig(parseTestFlags(t, "--config", configPath, "--env", tc.env)); !errors.Is(err, tc.want) {
+			t.Fatalf("%s, print-config: expected %v, got %v", tc.name, tc.want, err)
+		}
+	}
+}
+
+// TestGetConfigFromCliInvalidConfigIsFatal - invalid config stops the process, also when the API server re-enters a command
+func TestGetConfigFromCliInvalidConfigIsFatal(t *testing.T) {
+	if configPath := os.Getenv("TEST_FATAL_CONFIG"); configPath != "" {
+		_, err := GetConfigFromCli(parseTestFlags(t, "--config", configPath, "--command-id", "5", "--env", os.Getenv("TEST_FATAL_ENV")))
+		fmt.Printf("GetConfigFromCli returned %v\n", err)
+		os.Exit(0)
+	}
+	for _, tc := range []struct{ name, yaml, env, want string }{
+		{"broken yaml", "general: [", "S3_BUCKET=b", "can't parse config file"},
+		{"failed validation", "clickhouse:\n  timeout: wrong\n", "S3_BUCKET=b", "ValidateConfig"},
+		{"invalid secret ref", "s3:\n  secret_key: kubernetes/name\n", "S3_BUCKET=b", "invalid kubernetes secret ref"},
+		{"broken yaml and invalid env", "general: [", "S3_CONCURRENCY=abc", "can't parse config file"},
+	} {
+		configPath := filepath.Join(t.TempDir(), "config.yml")
+		if err := os.WriteFile(configPath, []byte(tc.yaml), 0600); err != nil {
+			t.Fatalf("can't write config file: %v", err)
+		}
+		kubeConfig := filepath.Join(t.TempDir(), "kubeconfig")
+		if err := os.WriteFile(kubeConfig, []byte("apiVersion: v1\nkind: Config\nclusters: [{name: c, cluster: {server: 'http://127.0.0.1:1'}}]\ncontexts: [{name: c, context: {cluster: c}}]\ncurrent-context: c\n"), 0600); err != nil {
+			t.Fatalf("can't write kubeconfig: %v", err)
+		}
+		cmd := exec.Command(os.Args[0], "-test.run=^TestGetConfigFromCliInvalidConfigIsFatal$")
+		cmd.Env = append(os.Environ(), "TEST_FATAL_CONFIG="+configPath, "TEST_FATAL_ENV="+tc.env, "KUBECONFIG="+kubeConfig)
+		out, err := cmd.CombinedOutput()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 || !strings.Contains(string(out), tc.want) {
+			t.Fatalf("%s: expected exit code 1 with %q, got %v, output: %s", tc.name, tc.want, err, out)
+		}
+	}
+}
+
+func getConfigFromCli(t *testing.T, ctx *cli.Command) *Config {
+	t.Helper()
+	cfg, err := GetConfigFromCli(ctx)
+	if err != nil {
+		t.Fatalf("GetConfigFromCli: %v", err)
+	}
+	return cfg
 }
 
 func newEnvContext(t *testing.T, values ...string) *cli.Command {

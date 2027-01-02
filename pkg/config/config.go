@@ -957,7 +957,10 @@ func PrintConfig(ctx *cli.Command) error {
 	if ctx == nil {
 		cfg = DefaultConfig()
 	} else {
-		cfg = GetConfigFromCli(ctx)
+		var err error
+		if cfg, err = GetConfigFromCli(ctx); err != nil {
+			return err
+		}
 	}
 	yml, _ := yaml.Marshal(&cfg)
 	fmt.Print(string(yml))
@@ -1144,7 +1147,7 @@ func DefaultConfig() *Config {
 	}
 }
 
-func GetConfigFromCli(ctx *cli.Command) *Config {
+func GetConfigFromCli(ctx *cli.Command) (*Config, error) {
 	var oldEnvValues map[string]oldEnvValues
 	// peek disable_environment_override from the config file before applying --env,
 	// deliberately ignoring the environment, so the option can't be bypassed by the mechanisms it disables
@@ -1158,7 +1161,9 @@ func GetConfigFromCli(ctx *cli.Command) *Config {
 	configPath := GetConfigPath(ctx)
 	cfg, err := LoadConfig(configPath)
 	if err != nil {
-		log.Fatal().Stack().Err(err).Send()
+		// the server process shall not keep --env values which it can't load
+		RestoreEnvVars(oldEnvValues)
+		return nil, configLoadError(configPath, err, len(oldEnvValues) > 0)
 	}
 	// --env stays in the process environment, so config reloads of long-lived `watch` and `server` see it with plain LoadConfig,
 	// only commands re-entered from the API server restore it, their own --env shall not leak into the server process
@@ -1185,7 +1190,28 @@ func GetConfigFromCli(ctx *cli.Command) *Config {
 	if ctx.Bool("allow-missing-files") {
 		cfg.General.AllowMissingFilesOnDownload = true
 	}
-	return cfg
+	return cfg, nil
+}
+
+// ErrInvalidEnvOverride - config can't be loaded only because of --env values of the command
+var ErrInvalidEnvOverride = errors.New("invalid --env")
+
+// configLoadError returns only the errors which are not caused by the config itself: wrong --env of the command and
+// unavailable kubernetes secrets, they shall fail the command and not the API server which re-enters commands in its own process.
+// Invalid config is always fatal, also for a running API server, to make the misconfiguration visible as CrashLoopBackOff
+// or a failed systemd unit, https://github.com/Altinity/clickhouse-backup/issues/1763
+func configLoadError(configPath string, err error, envOverridden bool) error {
+	if envOverridden && !errors.Is(err, errKubernetesSecretUnavailable) {
+		_, configErr := LoadConfig(configPath)
+		if configErr == nil {
+			return fmt.Errorf("%w: %w", ErrInvalidEnvOverride, err)
+		}
+		err = configErr
+	}
+	if !errors.Is(err, errKubernetesSecretUnavailable) {
+		log.Fatal().Stack().Err(err).Send()
+	}
+	return err
 }
 
 func GetConfigPath(ctx *cli.Command) string {
