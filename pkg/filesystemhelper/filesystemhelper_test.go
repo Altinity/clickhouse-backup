@@ -315,3 +315,22 @@ func BenchmarkMoveShadowToBackupDiffFromRemote(b *testing.B) {
 		})
 	}
 }
+
+func TestChownReleasesLockOnError(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("Chown does nothing without root")
+	}
+	savedUid, savedGid := uid, gid
+	uid, gid = nil, nil
+	defer func() { uid, gid = savedUid, savedGid }()
+
+	dir := t.TempDir()
+	disks := []clickhouse.Disk{{Name: "default", Path: filepath.Join(dir, "missing")}}
+	if err := Chown(dir, &clickhouse.ClickHouse{}, disks, false); err == nil {
+		t.Fatal("expected error for a missing data path")
+	}
+	if !chownLock.TryLock() {
+		t.Fatal("chownLock is still held after an error")
+	}
+	chownLock.Unlock()
+}
